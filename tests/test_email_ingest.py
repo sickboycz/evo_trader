@@ -21,3 +21,12 @@ def test_email_ingest_from_eml(tmp_path: Path) -> None:
     assert out.exists()
     assert "Market moved higher" in digest["summary"]
     assert digest["attachments"]
+    assert digest["source_mode"] == "eml"
+
+
+def test_email_ingest_fallback_status(tmp_path: Path) -> None:
+    out = tmp_path / "digest.json"
+    digest = run_email_ingest(24, out_path=out, eml_path=None)
+    assert out.exists()
+    if digest.get("source_mode") == "none":
+        assert digest["status"] == "digest_unavailable"

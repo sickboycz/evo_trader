@@ -20,6 +20,8 @@ class IBKRGatewayAdapter(BrokerAdapter):
         self.connected = False
         self._recent_order_ts: list[float] = []
         self._positions: dict[str, float] = {}
+        self._order_seq = 0
+        self._orders: list[dict] = []
 
     def connect(self) -> None:
         self.connected = True
@@ -46,15 +48,24 @@ class IBKRGatewayAdapter(BrokerAdapter):
     def submit_order(self, order: BrokerOrder) -> str:
         self.ensure_connection()
         self._apply_pacing()
+        if order.side.upper() not in {"BUY", "SELL"}:
+            raise ValueError("order side must be BUY or SELL")
+        if order.qty <= 0:
+            raise ValueError("order quantity must be positive")
 
         signed_qty = order.qty if order.side.upper() == "BUY" else -order.qty
         self._positions[order.symbol] = self._positions.get(order.symbol, 0.0) + signed_qty
-        oid = f"paper_{order.symbol}_{int(time.time() * 1000)}"
+        self._order_seq += 1
+        oid = f"paper_{order.symbol}_{self._order_seq:08d}"
+        self._orders.append({"id": oid, "symbol": order.symbol, "qty": order.qty, "side": order.side.upper()})
         return oid
 
     def reconcile_positions(self) -> dict[str, float]:
         self.ensure_connection()
         return dict(self._positions)
+
+    def latest_orders(self, limit: int = 20) -> list[dict]:
+        return self._orders[-limit:]
 
 
 def paper_connectivity_test() -> bool:
@@ -66,7 +77,7 @@ def paper_connectivity_test() -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="IBKR Gateway sidecar skeleton")
+    parser = argparse.ArgumentParser(description="IBKR Gateway sidecar runtime adapter")
     parser.add_argument("--paper-test", action="store_true")
     args = parser.parse_args()
 

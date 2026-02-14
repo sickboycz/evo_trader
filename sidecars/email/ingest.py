@@ -103,15 +103,22 @@ def run_email_ingest(since_hours: int, out_path: Path, eml_path: Path | None = N
     digest: dict
     if eml_path is not None:
         digest = _load_from_eml(eml_path)
+        digest["source_mode"] = "eml"
     else:
         fetched = _imap_fetch_latest_digest(since_hours=since_hours)
-        digest = fetched or {
-            "subject": "",
-            "from": "",
-            "date": "",
-            "summary": "No digest found",
-            "attachments": [],
-        }
+        if fetched is not None:
+            digest = fetched
+            digest["source_mode"] = "imap"
+        else:
+            digest = {
+                "subject": "",
+                "from": "",
+                "date": "",
+                "summary": "",
+                "attachments": [],
+                "status": "digest_unavailable",
+                "source_mode": "none",
+            }
 
     digest["generated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,19 @@ def test_ibkr_paper_connectivity() -> None:
 def test_ibkr_reconcile_positions() -> None:
     adapter = IBKRGatewayAdapter()
     adapter.connect()
-    adapter.submit_order(BrokerOrder(symbol="BTC", qty=1.0, side="BUY"))
+    oid = adapter.submit_order(BrokerOrder(symbol="BTC", qty=1.0, side="BUY"))
     positions = adapter.reconcile_positions()
+    assert oid.endswith("00000001")
+    assert adapter.latest_orders(1)[0]["id"] == oid
     assert positions["BTC"] == 1.0
+
+
+def test_ibkr_rejects_bad_order() -> None:
+    adapter = IBKRGatewayAdapter()
+    adapter.connect()
+    try:
+        adapter.submit_order(BrokerOrder(symbol="BTC", qty=-1.0, side="BUY"))
+    except ValueError as exc:
+        assert "quantity" in str(exc)
+    else:
+        raise AssertionError("Expected invalid quantity rejection")
