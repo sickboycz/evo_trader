@@ -14,7 +14,7 @@ def get_json(url: str) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-def start_control_plane(port: int, artifact_dir: Path, ops_state: Path) -> subprocess.Popen:
+def start_control_plane(port: int, artifact_dir: Path, ops_state: Path, binance_status_url: str) -> subprocess.Popen:
     return subprocess.Popen(
         [
             ".venv/bin/python",
@@ -26,6 +26,8 @@ def start_control_plane(port: int, artifact_dir: Path, ops_state: Path) -> subpr
             str(artifact_dir),
             "--ops-state",
             str(ops_state),
+            "--binance-status-url",
+            binance_status_url,
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -67,7 +69,8 @@ def main() -> int:
     artifact_dir = Path("outputs/smoke_replay")
     ops_state = Path("outputs/ops/state_runtime_chaos.json")
 
-    control_plane = start_control_plane(cp_port, artifact_dir, ops_state)
+    binance_status_url = f"http://127.0.0.1:{binance_port}/status"
+    control_plane = start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url)
     binance = start_binance(binance_port, seed=29)
 
     rng = random.Random(29)
@@ -80,6 +83,7 @@ def main() -> int:
             bar = get_json(f"http://127.0.0.1:{binance_port}/next_bar")
 
             assert "mode" in status
+            assert "binance" in status and "ws_state" in status["binance"]
             assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
             assert checklist["state"] in {"green", "yellow", "red"}
             assert bar["symbol"] == "BTCUSDT"
@@ -88,7 +92,7 @@ def main() -> int:
                 if rng.random() < 0.5:
                     control_plane = restart(
                         control_plane,
-                        lambda: start_control_plane(cp_port, artifact_dir, ops_state),
+                        lambda: start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url),
                     )
                 else:
                     binance = restart(binance, lambda: start_binance(binance_port, seed=29))

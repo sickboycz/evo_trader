@@ -70,6 +70,12 @@ class EngineState:
     orders_today: int = 0
     baseline_nav_today: float = 100_000.0
     paused: bool = False
+    execution_enabled: bool = True
+    binance_ws_state: str = "UNKNOWN"
+    binance_staleness_s: float | None = None
+    binance_reconnects_total: int = 0
+    binance_gaps_detected_total: int = 0
+    binance_last_kline_close_ts: str | None = None
     rails: RiskRails = field(default_factory=RiskRails)
     jobs: JobsOutput = field(default_factory=JobsOutput)
     families: list[Family] = field(default_factory=list)

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 
 from engine_py.charter_gate import check_charters
 from engine_py.export.validate import validate_artifact_dir
@@ -13,9 +15,15 @@ from engine_py.ops_state import DEFAULT_STATE_PATH, load_state, save_state
 
 
 class ControlPlaneState:
-    def __init__(self, artifact_dir: Path, ops_state_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        artifact_dir: Path,
+        ops_state_path: Path | None = None,
+        binance_status_url: str = "",
+    ) -> None:
         self.artifact_dir = artifact_dir
         self.ops_state_path = ops_state_path or DEFAULT_STATE_PATH
+        self.binance_status_url = binance_status_url.strip()
 
     def _load_ops(self) -> dict:
         return load_state(self.ops_state_path)
@@ -43,6 +51,24 @@ class ControlPlaneState:
         return events[-limit:]
 
     @staticmethod
+    def _now_ts() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _append_runtime_event(self, event_type: str, payload: dict) -> None:
+        events_path = self.artifact_dir / "events.ndjson"
+        events = self._load_events(limit=1)
+        step = 0
+        if events:
+            try:
+                step = int(events[-1].get("step", 0))
+            except (TypeError, ValueError):
+                step = 0
+        event = {"type": event_type, "ts": self._now_ts(), "step": step, "payload": payload}
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, sort_keys=True) + "\n")
+
+    @staticmethod
     def _latest_of_type(events: list[dict], event_type: str) -> dict | None:
         for event in reversed(events):
             if event.get("type") == event_type:
@@ -58,6 +84,46 @@ class ControlPlaneState:
         if not isinstance(drift, dict):
             return {"go_live_state": "unknown", "paper_only": True, "reasons": ["invalid_drift_report"]}
         return drift
+
+    def _binance_payload(self) -> dict:
+        default_payload = {
+            "ws_state": "UNKNOWN",
+            "staleness_s": None,
+            "reconnects_total": 0,
+            "gaps_detected_total": 0,
+            "last_kline_close_ts": None,
+        }
+        if not self.binance_status_url:
+            payload = dict(default_payload)
+            payload["detail"] = "binance_status_url_not_configured"
+            return payload
+        try:
+            with urlopen(self.binance_status_url, timeout=2.0) as response:
+                raw = response.read().decode("utf-8")
+                parsed = json.loads(raw)
+        except Exception as exc:
+            payload = dict(default_payload)
+            payload["ws_state"] = "DOWN"
+            payload["detail"] = str(exc)
+            return payload
+
+        if not isinstance(parsed, dict):
+            payload = dict(default_payload)
+            payload["ws_state"] = "DOWN"
+            payload["detail"] = "invalid_binance_status_payload"
+            return payload
+
+        payload = dict(default_payload)
+        payload.update(
+            {
+                "ws_state": str(parsed.get("ws_state", "UNKNOWN")).upper(),
+                "staleness_s": parsed.get("staleness_s"),
+                "reconnects_total": int(parsed.get("reconnects_total", 0) or 0),
+                "gaps_detected_total": int(parsed.get("gaps_detected_total", 0) or 0),
+                "last_kline_close_ts": parsed.get("last_kline_close_ts"),
+            }
+        )
+        return payload
 
     def pause(self) -> dict:
         state = self._load_ops()
@@ -86,13 +152,46 @@ class ControlPlaneState:
     def status_payload(self) -> dict:
         ops_state = self._load_ops()
         drift = self._drift_payload()
+        mode = ops_state.get("mode", "replay")
+        paused = bool(ops_state.get("paused", False))
+        binance = self._binance_payload()
+        ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
+
+        stale_incident = mode in {"paper", "live"} and ws_state in {"STALE", "DOWN"}
+        incident_flag = bool(ops_state.get("data_stale_incident", False))
+        if stale_incident and not incident_flag:
+            self._append_runtime_event(
+                "DATA_STALE",
+                {
+                    "ws_state": ws_state,
+                    "staleness_s": binance.get("staleness_s"),
+                    "reconnects_total": binance.get("reconnects_total", 0),
+                    "gaps_detected_total": binance.get("gaps_detected_total", 0),
+                },
+            )
+            ops_state["data_stale_incident"] = True
+            save_state(ops_state, self.ops_state_path)
+        elif (not stale_incident) and incident_flag:
+            ops_state["data_stale_incident"] = False
+            self._append_runtime_event(
+                "DATA_RECOVERED",
+                {
+                    "ws_state": ws_state,
+                    "last_kline_close_ts": binance.get("last_kline_close_ts"),
+                },
+            )
+            save_state(ops_state, self.ops_state_path)
+
+        execution_enabled = not paused and not stale_incident
         return {
-            "mode": ops_state.get("mode", "replay"),
-            "paused": bool(ops_state.get("paused", False)),
+            "mode": mode,
+            "paused": paused,
             "ops_reason": ops_state.get("reason", ""),
             "drift": drift,
             "go_live_state": drift.get("go_live_state", "unknown"),
-            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "execution_enabled": execution_enabled,
+            "binance": binance,
+            "updated_at": self._now_ts(),
         }
 
     def forecast_payload(self) -> dict:
@@ -316,8 +415,18 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
 
-def serve(host: str, port: int, artifact_dir: Path, ops_state_path: Path | None = None) -> None:
-    state = ControlPlaneState(artifact_dir=artifact_dir, ops_state_path=ops_state_path)
+def serve(
+    host: str,
+    port: int,
+    artifact_dir: Path,
+    ops_state_path: Path | None = None,
+    binance_status_url: str = "",
+) -> None:
+    state = ControlPlaneState(
+        artifact_dir=artifact_dir,
+        ops_state_path=ops_state_path,
+        binance_status_url=binance_status_url,
+    )
 
     class Handler(ControlPlaneHandler):
         pass
@@ -330,13 +439,25 @@ def serve(host: str, port: int, artifact_dir: Path, ops_state_path: Path | None 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run local engine control-plane server")
+    env_binance_status_url = os.environ.get("BINANCE_STATUS_URL", "").strip()
+    if not env_binance_status_url:
+        stream_url = os.environ.get("BINANCE_STREAM_URL", "").strip().rstrip("/")
+        if stream_url:
+            env_binance_status_url = f"{stream_url}/status"
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8090, type=int)
     parser.add_argument("--artifact-dir", default="outputs/smoke_replay")
     parser.add_argument("--ops-state", default=str(DEFAULT_STATE_PATH))
+    parser.add_argument("--binance-status-url", default=env_binance_status_url)
     args = parser.parse_args()
 
-    serve(args.host, args.port, Path(args.artifact_dir), Path(args.ops_state))
+    serve(
+        args.host,
+        args.port,
+        Path(args.artifact_dir),
+        Path(args.ops_state),
+        args.binance_status_url,
+    )
     return 0
 
 

@@ -1,4 +1,7 @@
+import json
+import threading
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from engine_py.control_plane import ControlPlaneState
 
@@ -70,3 +73,67 @@ def test_switch_mode_live_blocked_on_red_drift(tmp_path: Path) -> None:
         assert "blocked" in str(exc)
     else:
         raise AssertionError("Expected live mode to be blocked")
+
+
+def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_path: Path) -> None:
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "drift_report.json").write_text(
+        '{"go_live_state":"green","paper_only":false,"reasons":[],"metrics":{}}',
+        encoding="utf-8",
+    )
+    (artifact_dir / "events.ndjson").write_text("", encoding="utf-8")
+
+    ws_payload = {"ws_state": "STALE", "staleness_s": 48.2, "reconnects_total": 2, "gaps_detected_total": 1}
+
+    class _BinanceStatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(ws_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _BinanceStatusHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/status"
+        state = ControlPlaneState(
+            artifact_dir=artifact_dir,
+            ops_state_path=tmp_path / "state.json",
+            binance_status_url=url,
+        )
+        state.switch_mode("paper")
+
+        status = state.status_payload()
+        assert status["binance"]["ws_state"] == "STALE"
+        assert status["execution_enabled"] is False
+
+        # Repeat status call while still stale; event should be emitted once.
+        _ = state.status_payload()
+        stale_events = [
+            json.loads(line)
+            for line in (artifact_dir / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len([evt for evt in stale_events if evt.get("type") == "DATA_STALE"]) == 1
+
+        ws_payload["ws_state"] = "HEALTHY"
+        ws_payload["staleness_s"] = 1.0
+        status_recovered = state.status_payload()
+        assert status_recovered["execution_enabled"] is True
+
+        events = [
+            json.loads(line)
+            for line in (artifact_dir / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len([evt for evt in events if evt.get("type") == "DATA_RECOVERED"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

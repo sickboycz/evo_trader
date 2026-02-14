@@ -6,6 +6,7 @@ import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from engine_py.core.state import EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode
 from engine_py.council.council import CouncilEngine
@@ -91,6 +92,7 @@ class Engine:
         )
         self._t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self._last_event_hash: str | None = None
+        self._data_stale_incident_open = False
         self._append_event(
             {
                 "type": "SETTLEMENT_FORMED",
@@ -127,6 +129,48 @@ class Engine:
         self._last_event_hash = hashlib.sha256(encoded).hexdigest()
         self.state.append_event(event)
 
+    def update_market_data_status(self, status: dict[str, Any]) -> None:
+        ws_state = str(status.get("ws_state", "UNKNOWN")).upper()
+        self.state.binance_ws_state = ws_state
+        staleness = status.get("staleness_s")
+        self.state.binance_staleness_s = float(staleness) if isinstance(staleness, (int, float)) else None
+        self.state.binance_reconnects_total = int(status.get("reconnects_total", 0) or 0)
+        self.state.binance_gaps_detected_total = int(status.get("gaps_detected_total", 0) or 0)
+        last_close = status.get("last_kline_close_ts")
+        self.state.binance_last_kline_close_ts = str(last_close) if isinstance(last_close, str) else None
+
+        stale_incident = self.state.mode in {"paper", "live"} and ws_state in {"STALE", "DOWN"}
+        self.state.execution_enabled = not stale_incident
+
+        if stale_incident and not self._data_stale_incident_open:
+            self._append_event(
+                {
+                    "type": "DATA_STALE",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "ws_state": ws_state,
+                        "staleness_s": self.state.binance_staleness_s,
+                        "reconnects_total": self.state.binance_reconnects_total,
+                        "gaps_detected_total": self.state.binance_gaps_detected_total,
+                    },
+                }
+            )
+            self._data_stale_incident_open = True
+        elif (not stale_incident) and self._data_stale_incident_open:
+            self._append_event(
+                {
+                    "type": "DATA_RECOVERED",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "ws_state": ws_state,
+                        "last_kline_close_ts": self.state.binance_last_kline_close_ts,
+                    },
+                }
+            )
+            self._data_stale_incident_open = False
+
     def tick_sim(self) -> dict:
         if self.state.paused:
             return {"type": "ENGINE_PAUSED", "ts": self._ts(), "step": self.state.step, "payload": {"paused": True}}
@@ -152,7 +196,7 @@ class Engine:
         }
         self._append_event(event)
 
-        if self.state.step % 2 == 0:
+        if self.state.step % 2 == 0 and self.state.execution_enabled:
             intent = OrderIntent(
                 farm_id=self.state.farms[0].id,
                 symbol="BTCUSDT",

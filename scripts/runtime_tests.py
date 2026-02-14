@@ -34,6 +34,8 @@ def main() -> int:
             str(artifact_dir),
             "--ops-state",
             str(ops_state),
+            "--binance-status-url",
+            "http://127.0.0.1:8016/status",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -61,6 +63,8 @@ def main() -> int:
 
         status = _get("http://127.0.0.1:8093/status")
         assert "mode" in status and "go_live_state" in status
+        assert "binance" in status and "ws_state" in status["binance"]
+        assert "execution_enabled" in status
 
         forecast = _get("http://127.0.0.1:8093/forecast")
         assert forecast["forecast"] in {"favorable", "neutral", "defensive"}

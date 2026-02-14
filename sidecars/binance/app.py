@@ -4,16 +4,19 @@ import argparse
 import asyncio
 import csv
 import json
-import os
-import random
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+
+from sidecars.binance.client import BinanceRestClient
+from sidecars.binance.config import BinanceConfig, from_env
+from sidecars.redact import redact_mapping, redact_with_values
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,8 @@ class RuntimeBar:
 
 class SyntheticBarStream:
     def __init__(self, symbol: str, interval: str, seed: int, start_ts: datetime, start_price: float) -> None:
+        import random
+
         self.symbol = symbol
         self.interval = interval
         self.rng = random.Random(seed)
@@ -90,6 +95,108 @@ class ReplayBarStream:
         return bar
 
 
+@dataclass
+class WsLivenessConfig:
+    stale_s: float = 15.0
+    gap_tolerance_s: float = 70.0
+
+
+class WsLivenessTracker:
+    def __init__(self, interval: str, config: WsLivenessConfig) -> None:
+        self.interval = interval
+        self.config = config
+        self.last_message_ts: float | None = None
+        self.last_kline_close_ts: float | None = None
+        self.bars_received_total = 0
+        self.bars_received_5m = 0
+        self.parse_errors_total = 0
+        self.reconnects_total = 0
+        self.gaps_detected_total = 0
+        self._bar_ts_5m: deque[float] = deque(maxlen=6000)
+        self._gap_ts_5m: deque[float] = deque(maxlen=200)
+        self._down = True
+
+    @staticmethod
+    def interval_seconds(interval: str) -> int:
+        if interval.endswith("m"):
+            return int(interval[:-1]) * 60
+        if interval.endswith("h"):
+            return int(interval[:-1]) * 3600
+        return 60
+
+    def mark_connected(self) -> None:
+        self._down = False
+
+    def mark_down(self) -> None:
+        self._down = True
+
+    def mark_reconnect(self) -> None:
+        self.reconnects_total += 1
+
+    def mark_parse_error(self) -> None:
+        self.parse_errors_total += 1
+        self.last_message_ts = time.time()
+
+    def on_bar(self, close_ts_ms: int | None, is_closed: bool) -> None:
+        now = time.time()
+        self.last_message_ts = now
+        self.bars_received_total += 1
+        self._bar_ts_5m.append(now)
+        self._prune_windows(now)
+
+        if is_closed and close_ts_ms is not None:
+            close_ts = close_ts_ms / 1000.0
+            if self.last_kline_close_ts is not None:
+                expected = self.interval_seconds(self.interval)
+                jump = close_ts - self.last_kline_close_ts
+                if jump > expected + self.config.gap_tolerance_s:
+                    self.gaps_detected_total += 1
+                    self._gap_ts_5m.append(now)
+            self.last_kline_close_ts = close_ts
+
+    def _prune_windows(self, now: float) -> None:
+        threshold = now - 300.0
+        while self._bar_ts_5m and self._bar_ts_5m[0] < threshold:
+            self._bar_ts_5m.popleft()
+        while self._gap_ts_5m and self._gap_ts_5m[0] < threshold:
+            self._gap_ts_5m.popleft()
+        self.bars_received_5m = len(self._bar_ts_5m)
+
+    def staleness_s(self) -> float:
+        if self.last_message_ts is None:
+            return 1e9
+        return max(0.0, time.time() - self.last_message_ts)
+
+    def ws_state(self) -> str:
+        stale = self.staleness_s()
+        gap_recent = len(self._gap_ts_5m)
+        if self._down:
+            return "DOWN"
+        if stale >= 3 * self.config.stale_s or gap_recent >= 3:
+            return "STALE"
+        if stale > self.config.stale_s or gap_recent > 0:
+            return "DEGRADED"
+        return "HEALTHY"
+
+    def snapshot(self) -> dict[str, Any]:
+        stale = self.staleness_s()
+        last_close = None
+        if self.last_kline_close_ts is not None:
+            last_close = datetime.fromtimestamp(self.last_kline_close_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        return {
+            "ws_state": self.ws_state(),
+            "staleness_s": round(stale, 3) if stale < 1e8 else None,
+            "last_message_ts": self.last_message_ts,
+            "last_kline_close_ts": last_close,
+            "bars_received_total": self.bars_received_total,
+            "bars_received_5m": self.bars_received_5m,
+            "parse_errors_total": self.parse_errors_total,
+            "reconnects_total": self.reconnects_total,
+            "gaps_detected_total": self.gaps_detected_total,
+            "interval": self.interval,
+        }
+
+
 def parse_start_ts(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
 
@@ -126,7 +233,11 @@ def build_ws_uri(base_url: str, symbol: str, interval: str) -> str:
 
 
 def parse_binance_ws_payload(payload: dict[str, Any], symbol: str, interval: str) -> RuntimeBar | None:
-    # Supports both direct and combined stream envelopes.
+    parsed = parse_binance_ws_payload_details(payload, symbol, interval)
+    return parsed["bar"] if parsed is not None else None
+
+
+def parse_binance_ws_payload_details(payload: dict[str, Any], symbol: str, interval: str) -> dict[str, Any] | None:
     data = payload.get("data", payload)
     kline = data.get("k") if isinstance(data, dict) else None
     if not isinstance(kline, dict):
@@ -134,8 +245,10 @@ def parse_binance_ws_payload(payload: dict[str, Any], symbol: str, interval: str
 
     try:
         ts_ms = int(kline["t"])
+        close_ts_ms = int(kline.get("T", ts_ms))
+        is_closed = bool(kline.get("x", False))
         ts = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-        return RuntimeBar(
+        bar = RuntimeBar(
             symbol=str(kline.get("s", symbol)),
             interval=str(kline.get("i", interval)),
             ts=ts,
@@ -146,6 +259,7 @@ def parse_binance_ws_payload(payload: dict[str, Any], symbol: str, interval: str
             volume=float(kline["v"]),
             is_gap=False,
         )
+        return {"bar": bar, "is_closed": is_closed, "close_ts_ms": close_ts_ms}
     except (KeyError, ValueError, TypeError):
         return None
 
@@ -158,6 +272,8 @@ class BinanceWSStream:
         ws_base_url: str,
         reconnect_delay_sec: float = 1.0,
         queue_size: int = 256,
+        stale_s: float = 15.0,
+        gap_tolerance_s: float = 70.0,
     ) -> None:
         self.symbol = symbol
         self.interval = interval
@@ -168,24 +284,33 @@ class BinanceWSStream:
         self._errors: deque[str] = deque(maxlen=32)
         self._lock = threading.Lock()
         self._started = False
+        self.liveness = WsLivenessTracker(interval=interval, config=WsLivenessConfig(stale_s=stale_s, gap_tolerance_s=gap_tolerance_s))
 
     def ingest_payload(self, payload: dict[str, Any]) -> None:
-        bar = parse_binance_ws_payload(payload, symbol=self.symbol, interval=self.interval)
-        if bar is None:
+        parsed = parse_binance_ws_payload_details(payload, symbol=self.symbol, interval=self.interval)
+        if parsed is None:
+            self.liveness.mark_parse_error()
             return
+
+        bar = parsed["bar"]
+        is_closed = bool(parsed["is_closed"])
+        close_ts_ms = int(parsed["close_ts_ms"])
         with self._lock:
             self._latest = bar
             self._queue.append(bar)
+            self.liveness.on_bar(close_ts_ms=close_ts_ms, is_closed=is_closed)
 
     def status(self) -> dict:
         with self._lock:
-            return {
+            base = {
                 "started": self._started,
                 "ws_uri": self.ws_uri,
                 "queue_depth": len(self._queue),
                 "latest_ts": self._latest.ts if self._latest else None,
                 "errors": list(self._errors),
             }
+            base.update(self.liveness.snapshot())
+            return base
 
     def next_bar(self) -> RuntimeBar:
         with self._lock:
@@ -196,25 +321,25 @@ class BinanceWSStream:
         raise ValueError("no websocket bars available yet")
 
     async def _run_ws_forever(self) -> None:
-        try:
-            import websockets
-        except Exception as exc:  # pragma: no cover - exercised in runtime only
-            self._errors.append(f"websockets import error: {exc}")
-            return
+        import websockets
 
         while True:
             try:
                 async with websockets.connect(self.ws_uri, ping_interval=20, ping_timeout=20) as ws:
                     self._started = True
+                    self.liveness.mark_connected()
                     async for raw in ws:
                         try:
                             payload = json.loads(raw)
                         except json.JSONDecodeError:
+                            self.liveness.mark_parse_error()
                             continue
                         self.ingest_payload(payload)
             except Exception as exc:  # pragma: no cover - runtime reconnect path
                 with self._lock:
                     self._errors.append(str(exc))
+                    self.liveness.mark_reconnect()
+                    self.liveness.mark_down()
                 await asyncio.sleep(self.reconnect_delay_sec)
 
     def start_background(self) -> None:
@@ -225,25 +350,25 @@ class BinanceWSStream:
         thread.start()
 
 
-async def fetch_ws_bars_once(ws_uri: str, symbol: str, interval: str, limit: int, timeout_sec: float) -> list[RuntimeBar]:
+async def fetch_ws_bars_once(ws_uri: str, symbol: str, interval: str, limit: int, timeout_sec: float) -> list[dict[str, Any]]:
     import websockets
 
-    bars: list[RuntimeBar] = []
+    parsed_bars: list[dict[str, Any]] = []
     async with websockets.connect(ws_uri, ping_interval=20, ping_timeout=20) as ws:
         started = time.time()
-        while len(bars) < limit:
+        while len(parsed_bars) < limit:
             remaining = timeout_sec - (time.time() - started)
             if remaining <= 0:
                 raise TimeoutError("timeout waiting for websocket bars")
             raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
             payload = json.loads(raw)
-            bar = parse_binance_ws_payload(payload, symbol=symbol, interval=interval)
-            if bar is not None:
-                bars.append(bar)
-    return bars
+            parsed = parse_binance_ws_payload_details(payload, symbol=symbol, interval=interval)
+            if parsed is not None:
+                parsed_bars.append(parsed)
+    return parsed_bars
 
 
-def make_stream(args):
+def make_stream(args, config: BinanceConfig):
     if args.mode == "replay":
         if not args.from_csv:
             raise ValueError("--from-csv is required when --mode replay")
@@ -251,12 +376,14 @@ def make_stream(args):
         return ReplayBarStream(bars)
 
     if args.mode == "ws":
-        ws_base_url = args.ws_base_url or os.environ.get("BINANCE_WS_BASE_URL", "wss://stream.binance.com:9443/ws")
+        ws_base_url = args.ws_base_url or config.ws_base_url
         return BinanceWSStream(
             symbol=args.symbol,
             interval=args.interval,
             ws_base_url=ws_base_url,
             reconnect_delay_sec=args.ws_reconnect_sec,
+            stale_s=config.ws_stale_s if args.ws_stale_s is None else args.ws_stale_s,
+            gap_tolerance_s=config.ws_gap_tolerance_s if args.ws_gap_tolerance_s is None else args.ws_gap_tolerance_s,
         )
 
     return SyntheticBarStream(
@@ -272,6 +399,26 @@ def serve_stream(host: str, port: int, stream) -> None:
     if isinstance(stream, BinanceWSStream):
         stream.start_background()
 
+    def status_payload() -> dict[str, Any]:
+        if isinstance(stream, BinanceWSStream):
+            payload = stream.status()
+            payload["mode"] = "ws"
+            return payload
+        return {
+            "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
+            "started": True,
+            "ws_state": "N/A",
+            "staleness_s": None,
+            "last_message_ts": None,
+            "last_kline_close_ts": None,
+            "bars_received_total": None,
+            "bars_received_5m": None,
+            "parse_errors_total": 0,
+            "reconnects_total": 0,
+            "gaps_detected_total": 0,
+            "latest_ts": None,
+        }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A003
             return
@@ -286,10 +433,11 @@ def serve_stream(host: str, port: int, stream) -> None:
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "service": "binance", "mode": getattr(stream, "__class__").__name__})
+                mode_name = getattr(stream, "__class__").__name__
+                self._send_json(200, {"status": "ok", "service": "binance", "mode": mode_name})
                 return
-            if self.path == "/status" and isinstance(stream, BinanceWSStream):
-                self._send_json(200, stream.status())
+            if self.path == "/status":
+                self._send_json(200, status_payload())
                 return
             if self.path == "/next_bar":
                 try:
@@ -305,6 +453,127 @@ def serve_stream(host: str, port: int, stream) -> None:
     server.serve_forever()
 
 
+def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
+    client = BinanceRestClient(config)
+    secret_values = [config.api_key, config.api_secret]
+
+    def _safe_detail(exc: Exception) -> str:
+        return redact_with_values(str(exc), secret_values)
+
+    def _suggest_test_quantity(exchange_info: dict[str, Any], symbol: str) -> str:
+        symbols = exchange_info.get("symbols")
+        if not isinstance(symbols, list):
+            return "0.001"
+        for entry in symbols:
+            if not isinstance(entry, dict) or entry.get("symbol") != symbol:
+                continue
+            filters = entry.get("filters", [])
+            if not isinstance(filters, list):
+                continue
+            for filt in filters:
+                if not isinstance(filt, dict) or filt.get("filterType") != "LOT_SIZE":
+                    continue
+                min_qty = str(filt.get("minQty", "0.001"))
+                step_size = str(filt.get("stepSize", "0.001"))
+                try:
+                    qty = Decimal(min_qty)
+                    step = Decimal(step_size)
+                except InvalidOperation:
+                    return "0.001"
+                if qty <= 0:
+                    qty = Decimal("0.001")
+                if step > 0:
+                    qty = (qty / step).to_integral_value() * step
+                text = format(qty, "f")
+                return text.rstrip("0").rstrip(".") if "." in text else text
+        return "0.001"
+
+    summary: dict[str, Any] = {
+        "mode": args.mode,
+        "symbol": args.symbol,
+        "interval": args.interval,
+        "config": redact_mapping(
+            {
+                "api_key": config.api_key,
+                "api_secret": config.api_secret,
+                "api_base_url": config.api_base_url,
+                "ws_base_url": args.ws_base_url or config.ws_base_url,
+            }
+        ),
+        "checks": {
+            "config": {"ok": True, "detail": "loaded"},
+            "rest_time": {"ok": False, "detail": ""},
+            "rest_exchange_info": {"ok": False, "detail": ""},
+            "rest_account": {"ok": None, "detail": "skipped"},
+            "rest_order_test": {"ok": None, "detail": "skipped"},
+            "ws_message": {"ok": False, "detail": ""},
+            "ws_closed_kline": {"ok": False, "detail": "not_observed"},
+        },
+    }
+
+    if not str(args.ws_base_url or config.ws_base_url).startswith("ws"):
+        summary["checks"]["config"] = {"ok": False, "detail": "BINANCE_WS_BASE_URL must start with ws:// or wss://"}
+
+    try:
+        payload = client.get_server_time()
+        summary["checks"]["rest_time"] = {"ok": "serverTime" in payload, "detail": "ok"}
+    except Exception as exc:
+        summary["checks"]["rest_time"] = {"ok": False, "detail": _safe_detail(exc)}
+
+    exchange_info: dict[str, Any] = {}
+    try:
+        exchange_info = client.get_exchange_info()
+        ok = isinstance(exchange_info, dict) and "symbols" in exchange_info
+        summary["checks"]["rest_exchange_info"] = {"ok": ok, "detail": "ok" if ok else "missing_symbols"}
+    except Exception as exc:
+        summary["checks"]["rest_exchange_info"] = {"ok": False, "detail": _safe_detail(exc)}
+
+    if config.has_api_credentials:
+        try:
+            payload = client.get_account()
+            ok = isinstance(payload, dict) and "balances" in payload
+            summary["checks"]["rest_account"] = {"ok": ok, "detail": "ok" if ok else "missing_balances"}
+        except Exception as exc:
+            summary["checks"]["rest_account"] = {"ok": False, "detail": _safe_detail(exc)}
+
+        try:
+            quantity = _suggest_test_quantity(exchange_info, args.symbol)
+            payload = client.test_order(symbol=args.symbol, side="BUY", order_type="MARKET", quantity=quantity)
+            ok = isinstance(payload, dict)
+            summary["checks"]["rest_order_test"] = {"ok": ok, "detail": "ok" if ok else "bad_response"}
+        except Exception as exc:
+            summary["checks"]["rest_order_test"] = {"ok": False, "detail": _safe_detail(exc)}
+
+    ws_base = args.ws_base_url or config.ws_base_url
+    ws_uri = build_ws_uri(ws_base, symbol=args.symbol, interval=args.interval)
+    try:
+        parsed = asyncio.run(
+            fetch_ws_bars_once(
+                ws_uri=ws_uri,
+                symbol=args.symbol,
+                interval=args.interval,
+                limit=max(1, args.limit),
+                timeout_sec=args.ws_timeout_sec,
+            )
+        )
+        summary["checks"]["ws_message"] = {"ok": len(parsed) > 0, "detail": f"bars={len(parsed)}"}
+        summary["checks"]["ws_closed_kline"] = {
+            "ok": any(bool(item.get("is_closed", False)) for item in parsed),
+            "detail": "closed_observed" if any(bool(item.get("is_closed", False)) for item in parsed) else "no_closed_kline_yet",
+        }
+    except Exception as exc:
+        summary["checks"]["ws_message"] = {"ok": False, "detail": _safe_detail(exc)}
+
+    required = ["config", "rest_time", "rest_exchange_info", "ws_message"]
+    if config.has_api_credentials:
+        required += ["rest_account", "rest_order_test"]
+
+    ok = all(bool(summary["checks"][name]["ok"]) for name in required)
+    summary["required_checks"] = required
+    summary["result"] = "PASS" if ok else "FAIL"
+    return (0 if ok else 1), summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Binance sidecar runtime stream")
     parser.add_argument("--mode", default="synthetic", choices=["synthetic", "replay", "ws"])
@@ -316,21 +585,32 @@ def main() -> int:
     parser.add_argument("--from-csv")
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8011)
     parser.add_argument("--ws-base-url", default="")
     parser.add_argument("--ws-reconnect-sec", type=float, default=1.0)
     parser.add_argument("--ws-timeout-sec", type=float, default=12.0)
+    parser.add_argument("--ws-stale-s", type=float)
+    parser.add_argument("--ws-gap-tolerance-s", type=float)
+    parser.add_argument("--env-file", default="config/runtime.env")
     args = parser.parse_args()
 
-    stream = make_stream(args)
+    config = from_env(args.env_file)
+
+    if args.self_check:
+        code, summary = run_self_check(args, config)
+        print(json.dumps(summary, sort_keys=True))
+        return code
+
+    stream = make_stream(args, config)
 
     if args.serve:
         serve_stream(args.host, args.port, stream)
         return 0
 
     if isinstance(stream, BinanceWSStream):
-        bars = asyncio.run(
+        parsed = asyncio.run(
             fetch_ws_bars_once(
                 ws_uri=stream.ws_uri,
                 symbol=args.symbol,
@@ -339,8 +619,8 @@ def main() -> int:
                 timeout_sec=args.ws_timeout_sec,
             )
         )
-        for bar in bars:
-            print(json.dumps(bar.to_dict(), sort_keys=True))
+        for item in parsed:
+            print(json.dumps(item["bar"].to_dict(), sort_keys=True))
         return 0
 
     for _ in range(max(1, args.limit)):

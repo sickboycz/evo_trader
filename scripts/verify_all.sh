@@ -4,6 +4,7 @@ set -euo pipefail
 make test
 make smoke_replay
 make check_charters
+make secret_hygiene
 make calibration
 make smoke_unity
 make lint_unity

@@ -25,6 +25,8 @@ jobs:
         run: make smoke_replay
       - name: Charter Gate
         run: make check_charters
+      - name: Secret Hygiene
+        run: make secret_hygiene
       - name: Runtime Config Presence (non-strict)
         run: make check_config
       - name: Calibration

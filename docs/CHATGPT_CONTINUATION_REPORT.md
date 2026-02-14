@@ -1,100 +1,82 @@
 # ChatGPT Continuation Report
-Version: 1.0.0
+Version: 1.2.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Working tree: clean
-- Latest commit: `113e962` (`Add Binance WebSocket stream mode and binance-only config profile`)
-- Recent hardening commits:
-  - `d012e8c` runtime credential config + chaos + soak
-  - `4dffb97` IBKR/email diagnostics hardening
-  - `3811e13` control-plane + sidecar integration hardening
-  - `9768667` ops/control-plane state unification
+- Baseline commit before this patch set: `4867fd5` (`Add ChatGPT continuation handoff report`)
+- Patch focus: Binance signed REST + self-check + WS liveness + control-plane stale-feed gating + secret hygiene
 
-## 2) What Is Implemented
-- Prompt 00–16 implementation is present (engine, schemas/validator, execution, civ/risk/council, sidecars, Unity skeleton, drift, calibration, ops).
-- Runtime integration path is now active and tested:
-  - Control-plane computed endpoints: `/status`, `/forecast`, `/checklist`, `/minutes`, `/ask`, `/pause`, `/resume`, `/switch-mode`
-  - Discord sidecar command flow integrated against control-plane
-  - Binance sidecar supports modes:
-    - `synthetic`
-    - `replay`
-    - `ws` (live Binance websocket with reconnect/backoff)
-- Verification automation:
-  - `make verify_all`
-  - `make runtime_tests`
-  - `make runtime_chaos`
-  - `make soak_runtime`
+## 2) What Was Added In This Patch
+- Binance signed REST client: `sidecars/binance/client.py`
+  - Public: `/api/v3/time`, `/api/v3/exchangeInfo`
+  - Signed: `/api/v3/account`, `/api/v3/order/test`
+  - Stable canonical query ordering, HMAC SHA256 signing, `timestamp`/`recvWindow`
+  - Retry/backoff+jitter, 429 + transient failure handling, secret-safe error redaction
+- Binance config model: `sidecars/binance/config.py`
+  - Added env-backed knobs for HTTP retries/timeouts and WS SLO thresholds
+- Redaction helper: `sidecars/redact.py`
+  - Mapping-level redaction + free-text replacement for secret values
+- Binance sidecar upgrades: `sidecars/binance/app.py`
+  - `--self-check` mode (machine-readable JSON + exit code)
+  - WS liveness tracker/state machine (`HEALTHY`/`DEGRADED`/`STALE`/`DOWN`)
+  - `/status` exposes liveness fields including staleness/reconnect/gap counters
+  - Self-check now performs config + REST + WS checks and sanitizes output
+- Engine stale-feed freeze path: `engine_py/core/simcore.py`, `engine_py/core/state.py`
+  - Added market-data status fields to state
+  - Added `update_market_data_status(...)`
+  - In `paper/live`, stale/down feed disables execution and emits single `DATA_STALE` incident event (plus `DATA_RECOVERED` on recovery)
+- Control-plane wiring: `engine_py/control_plane.py`
+  - Added Binance status ingestion (`--binance-status-url` / env fallback)
+  - `/status` now includes `binance.*` + `execution_enabled`
+  - Emits `DATA_STALE` once per incident and resets on recovery
+- Secret hygiene automation:
+  - `scripts/check_secret_hygiene.py`
+  - Verifies `config/runtime.env` is not tracked
+  - Scans tracked files for obvious secret leaks/patterns
+- Runtime/ops wiring:
+  - `scripts/smoke_binance_self_check.sh`
+  - `scripts/runtime_tests.sh` runs optional self-check + optional live WS pytest
+  - `scripts/runtime_tests.py` / `scripts/runtime_chaos_tests.py` now pass Binance status URL into control-plane
+  - `Makefile`, `scripts/verify_all.sh`, `.github/workflows/ci.yml` include `secret_hygiene`
+- Config template updates: `config/runtime.env.example`
+  - Added `WS_STALE_S`, `WS_GAP_TOLERANCE_S`, `BINANCE_STATUS_URL`
 
-## 3) Credentials / Config
-- Local credentials file: `config/runtime.env` (git-ignored)
-- Example template: `config/runtime.env.example`
-- Config validation:
-  - Binance-only profile (default): `make check_config`
-  - Full profile: `make check_config_full`
-
-Required for **binance-only** profile:
-- `BINANCE_API_KEY`
-- `BINANCE_API_SECRET`
-
-Optional/used depending on path:
-- `BINANCE_WS_BASE_URL` (default `wss://stream.binance.com:9443/ws`)
-- `BINANCE_API_BASE_URL`
+## 3) New Tests Added
+- `tests/test_binance_signing.py`
+- `tests/test_ws_liveness_state.py`
+- `tests/test_engine_market_data_gate.py`
+- `tests/test_control_plane_state.py` (extended stale incident behavior test)
+- Optional live runtime test: `tests_runtime/test_binance_ws_live_15m.py` (guarded by `RUN_LIVE_BINANCE_WS_TESTS=1`)
 
 ## 4) Verified Commands (latest known-good)
 ```bash
-make check_config
 make test
-make verify_all
+make runtime_tests
 make runtime_chaos
-make soak_runtime
+make smoke_replay
+make secret_hygiene
+make verify_all
 ```
 
-## 5) Binance WS Status
-Implemented in `sidecars/binance/app.py`:
-- URI builder: `build_ws_uri(...)`
-- Payload parser: `parse_binance_ws_payload(...)`
-- Live stream class: `BinanceWSStream`
-- Reconnect/backoff loop
-- HTTP endpoints:
-  - `GET /health`
-  - `GET /status` (WS stream status)
-  - `GET /next_bar`
-
-Run live WS sidecar:
+## 5) Self-Check Command
 ```bash
-python -m sidecars.binance.app --mode ws --serve --symbol BTCUSDT --interval 1m --port 8011
+python -m sidecars.binance.app --mode ws --self-check --symbol BTCUSDT --interval 1m --port 8011 --env-file config/runtime.env
 ```
+Notes:
+- Output is JSON and API keys/secrets are redacted.
+- Exit code is non-zero when required checks fail (for example invalid API key permissions).
 
-## 6) Known Gaps / Next Hardening Targets
-Priority order for next session:
-1. Binance private API integration for account/order runtime tests (currently WS is market-data focused).
-2. Add signed REST client module for Binance (`exchangeInfo`, balances, order test endpoint) with retries and rate-limit handling.
-3. Add WS liveness SLO checks (max staleness, reconnect counters) exposed in control-plane `/status`.
-4. Add real runtime test that validates sidecar can consume live bars for N minutes and assert no stale gaps.
-5. Tighten secret hygiene checks (assert `config/runtime.env` never tracked; add CI check for secret-like patterns in committed files).
+## 6) Remaining Practical Gaps
+1. Validate self-check with fully valid Binance API credentials/permissions to confirm end-to-end `PASS`/exit 0.
+2. Decide production thresholds for `WS_STALE_S` and `WS_GAP_TOLERANCE_S` under real traffic.
+3. Optionally enable guarded live runtime test (`RUN_LIVE_BINANCE_WS_TESTS=1`) in a controlled environment.
+4. If needed, wire engine `update_market_data_status(...)` directly into the runtime order loop used in deployment orchestration.
 
-## 7) Recommended Immediate Next Task
-Implement `sidecars/binance/client.py` with:
-- HMAC signing for private endpoints
-- `get_exchange_info()`
-- `get_account_balances()`
-- `test_order()` (paper/safe endpoint strategy)
-- unified retry/backoff wrapper
+## 7) Safety Notes
+- `config/runtime.env` must stay untracked.
+- Do not print raw env credentials in logs.
+- Keep live trading disabled until go-live gate is explicitly green.
 
-Then wire a new command:
-```bash
-python -m sidecars.binance.app --mode ws --self-check
-```
-that performs:
-- config validation
-- REST connectivity check
-- WS subscription check
-- returns machine-readable pass/fail summary.
-
-## 8) Safety Notes
-- Do not commit `config/runtime.env`.
-- Do not print raw secrets in logs or reports.
-- Keep live trading disabled; continue paper/runtime test-only posture until go-live gate explicitly passes.
-
+## 8) Continuation Rule
+- After each commit, refresh this report with commit refs, validation results, and immediate next actions.
