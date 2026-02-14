@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+
 
 def _parse_bool(raw: str, default: bool) -> bool:
     value = (raw or "").strip().lower()
@@ -25,6 +27,8 @@ class BinanceConfig:
     backoff_base_sec: float
     ws_stale_s: float
     ws_gap_tolerance_s: float
+    trading_symbol: str
+    stable_quotes: tuple[str, ...]
 
     def validate_policy(self) -> None:
         if self.venue_mode not in {"market_data_only", "broker_trade"}:
@@ -37,6 +41,7 @@ class BinanceConfig:
                 raise ValueError("BINANCE_MARKETDATA_ONLY must be enabled when VENUE_MODE=market_data_only")
             if self.execution_mode != "local_paper":
                 raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
+            validate_btc_stable_symbol(self.trading_symbol, self.stable_quotes)
 
         if self.live_trading_enabled:
             raise ValueError("LIVE_TRADING_ENABLED must remain disabled in this patch")
@@ -76,6 +81,8 @@ def from_env(env_file: str = "config/runtime.env") -> BinanceConfig:
         backoff_base_sec=float(os.environ.get("BINANCE_HTTP_BACKOFF_BASE_SEC", "0.5")),
         ws_stale_s=float(os.environ.get("WS_STALE_S", "15")),
         ws_gap_tolerance_s=float(os.environ.get("WS_GAP_TOLERANCE_S", "70")),
+        trading_symbol=os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper(),
+        stable_quotes=parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", "")),
     )
     config.validate_policy()
     return config

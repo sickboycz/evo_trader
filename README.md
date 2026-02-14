@@ -36,7 +36,8 @@ make bootstrap
 
 ### Credentials / Runtime Config
 1. Edit `config/runtime.env` with your secrets and endpoints.
-2. Validate config formatting/presence:
+2. Keep trading symbol policy on `BTC` vs stablecoins (`TRADING_SYMBOL=BTCUSDT` or `BTCUSDC`, etc.).
+3. Validate config formatting/presence:
 ```bash
 make check_config
 ```

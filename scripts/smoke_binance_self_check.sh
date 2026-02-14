@@ -6,7 +6,11 @@ if [[ "${RUN_BINANCE_SELF_CHECK:-1}" != "1" ]]; then
   exit 0
 fi
 
-SYMBOL="${BINANCE_SELF_CHECK_SYMBOL:-BTCUSDT}"
+SYMBOL="${BINANCE_SELF_CHECK_SYMBOL:-}"
+if [[ -z "${SYMBOL}" && -f "config/runtime.env" ]]; then
+  SYMBOL="$(grep -E '^TRADING_SYMBOL=' config/runtime.env | tail -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
+fi
+SYMBOL="${SYMBOL:-BTCUSDT}"
 INTERVAL="${BINANCE_SELF_CHECK_INTERVAL:-1m}"
 PORT="${BINANCE_SELF_CHECK_PORT:-8011}"
 

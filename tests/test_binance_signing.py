@@ -17,6 +17,8 @@ def test_market_data_only_blocks_private_endpoint_calls() -> None:
         backoff_base_sec=0.01,
         ws_stale_s=15.0,
         ws_gap_tolerance_s=70.0,
+        trading_symbol="BTCUSDT",
+        stable_quotes=("USDT", "USDC"),
     )
     client = BinanceRestClient(config)
 

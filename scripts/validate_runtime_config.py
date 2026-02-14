@@ -4,12 +4,15 @@ import argparse
 import os
 from pathlib import Path
 
+from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+
 PROFILE_REQUIRED_KEYS = {
     "full": [
         "VENUE_MODE",
         "EXECUTION_MODE",
         "LIVE_TRADING_ENABLED",
         "BINANCE_MARKETDATA_ONLY",
+        "TRADING_SYMBOL",
         "EMAIL_IMAP_HOST",
         "EMAIL_IMAP_USER",
         "EMAIL_IMAP_PASSWORD",
@@ -27,6 +30,7 @@ PROFILE_REQUIRED_KEYS = {
         "EXECUTION_MODE",
         "LIVE_TRADING_ENABLED",
         "BINANCE_MARKETDATA_ONLY",
+        "TRADING_SYMBOL",
         "BINANCE_API_BASE_URL",
         "BINANCE_WS_BASE_URL",
     ],
@@ -64,6 +68,8 @@ def _validate_policy() -> list[str]:
     execution_mode = os.environ.get("EXECUTION_MODE", "local_paper").strip()
     live = _parse_bool(os.environ.get("LIVE_TRADING_ENABLED", "0"))
     market_data_only = _parse_bool(os.environ.get("BINANCE_MARKETDATA_ONLY", "1"))
+    trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip()
+    stable_quotes_raw = os.environ.get("STABLECOIN_QUOTES", "")
 
     if venue_mode not in {"market_data_only", "broker_trade"}:
         errors.append("VENUE_MODE must be market_data_only|broker_trade")
@@ -75,6 +81,11 @@ def _validate_policy() -> list[str]:
             errors.append("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
         if not market_data_only:
             errors.append("BINANCE_MARKETDATA_ONLY must be 1 when VENUE_MODE=market_data_only")
+        try:
+            stable_quotes = parse_stable_quotes(stable_quotes_raw)
+            validate_btc_stable_symbol(trading_symbol, stable_quotes)
+        except ValueError as exc:
+            errors.append(str(exc))
 
     if live:
         errors.append("LIVE_TRADING_ENABLED must be 0 in this cycle")

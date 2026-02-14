@@ -1,20 +1,24 @@
 # ChatGPT Continuation Report
-Version: 1.3.0
+Version: 1.4.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
 - Baseline before this patch: `dd0399c`
 - Focus delivered: Binance market-data-only policy + local paper execution realism + execution calibration + ops/control-plane wiring
+- Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
 - `VENUE_MODE=market_data_only`
 - `EXECUTION_MODE=local_paper`
 - `LIVE_TRADING_ENABLED=0`
 - `BINANCE_MARKETDATA_ONLY=1`
+- `TRADING_SYMBOL=BTCUSDT` (or other `BTC`-stablecoin pair such as `BTCUSDC`)
+- `STABLECOIN_QUOTES=USDT,USDC,FDUSD,TUSD,BUSD,DAI`
 
 Implications:
 - Binance is public market data only (WS + public REST).
+- Trading symbol policy is enforced as `BTC` base + configured stablecoin quote.
 - No Binance private endpoints and no Binance orders.
 - No broker execution path enabled.
 - Live trading disabled.
@@ -26,12 +30,19 @@ Implications:
   - Public-only REST client (`/api/v3/time`, `/api/v3/exchangeInfo`)
   - Policy guard blocks private endpoint paths in market-data-only mode
 - `sidecars/binance/config.py`
-  - Runtime policy parsing + validation
+  - Runtime policy parsing + validation, including symbol enforcement (`BTC` vs stablecoin)
 - `sidecars/binance/app.py`
   - Self-check now market-data-only and keyless
   - JSON output fields: `market_data_ready`, `trade_ready=false`, `trade_ready_reason=policy_market_data_only`, `overall`
+  - Self-check/status now include resolved trading pair details and symbol
   - Exit code 0 when market data is ready
   - `/status` includes WS liveness + `policy: market_data_only`
+  - CLI `--symbol` now defaults to `TRADING_SYMBOL` and is policy-validated
+
+### Symbol policy module
+- `engine_py/policy/symbols.py` (+ `engine_py/policy/__init__.py`)
+  - Canonical symbol normalization, stablecoin quote parsing, pair splitting, and `BTC`-base enforcement
+  - Shared across sidecar config, runtime config validator, and engine
 
 ### Control-plane state model
 - `engine_py/control_plane.py`
@@ -41,6 +52,7 @@ Implications:
     - `broker_execution_ready` (always false)
     - `live_trading_enabled` (always false)
   - DATA_STALE / DATA_RECOVERED incident logging moved to ops runtime log (`outputs/ops/control_plane_events.ndjson`)
+  - `/status` policy payload now includes `trading_symbol`
 
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`
@@ -53,8 +65,9 @@ Implications:
     - fill occurs on later bar open according to `LATENCY_STEPS`
   - Emits `FARM_TRADE_OPEN`, `FARM_FILL`, `FARM_TRADE_CLOSE`
   - Tracks fee/slippage/turnover/trade counters in state
+  - Uses `TRADING_SYMBOL` (validated) instead of hardcoded pair
 - `engine_py/core/state.py`
-  - Added policy and execution-metric fields
+  - Added policy and execution-metric fields, including `trading_symbol`/`stablecoin_quotes`
 
 ### Calibration
 - `engine_py/calibration/exec_calibrate.py`
@@ -66,11 +79,11 @@ Implications:
 
 ### Runtime gates and scripts
 - `scripts/smoke_binance_self_check.sh`
-  - Runs market-data-only self-check and enforces expected policy output
+  - Runs market-data-only self-check and uses configured `TRADING_SYMBOL` by default
 - `scripts/runtime_tests.py`, `scripts/runtime_chaos_tests.py`
-  - Assert new control-plane status fields
+  - Assert new control-plane status fields and dynamic configured symbol
 - `scripts/validate_runtime_config.py`
-  - Enforces runtime policy consistency
+  - Enforces runtime policy consistency, including `BTC` vs stablecoin symbol constraint
 
 ### Unity/UX minimal updates
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
@@ -81,6 +94,7 @@ Implications:
 ## 4) New/Updated Tests
 - `tests/test_binance_signing.py` (policy blocking of private endpoint paths)
 - `tests/test_runtime_policy_config.py`
+- `tests/test_symbol_policy.py`
 - `tests/test_paper_execution_realism.py`
 - `tests/test_binance_sidecar.py` (self-check market-data-only semantics)
 - `tests/test_control_plane_state.py` (new status fields + stale/recovery incident behavior)
@@ -88,6 +102,7 @@ Implications:
 
 ## 5) Docs Updated
 - `README.md`
+- `config/runtime.env.example`
 - `docs/OPS_RELIABILITY_MANUAL.md`
 - `docs/ops/KILL_SWITCH.md`
 - `docs/ops/DATA_OUTAGE.md`

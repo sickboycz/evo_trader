@@ -8,6 +8,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from sidecars.binance.config import from_env
+
 
 def get_json(url: str) -> dict:
     with urllib.request.urlopen(url, timeout=5) as response:
@@ -35,7 +37,7 @@ def start_control_plane(port: int, artifact_dir: Path, ops_state: Path, binance_
     )
 
 
-def start_binance(port: int, seed: int) -> subprocess.Popen:
+def start_binance(port: int, seed: int, symbol: str) -> subprocess.Popen:
     return subprocess.Popen(
         [
             ".venv/bin/python",
@@ -46,6 +48,8 @@ def start_binance(port: int, seed: int) -> subprocess.Popen:
             str(port),
             "--seed",
             str(seed),
+            "--symbol",
+            symbol,
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -66,12 +70,13 @@ def main() -> int:
 
     cp_port = 8094
     binance_port = 8017
+    expected_symbol = from_env("config/runtime.env").trading_symbol
     artifact_dir = Path("outputs/smoke_replay")
     ops_state = Path("outputs/ops/state_runtime_chaos.json")
 
     binance_status_url = f"http://127.0.0.1:{binance_port}/status"
     control_plane = start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url)
-    binance = start_binance(binance_port, seed=29)
+    binance = start_binance(binance_port, seed=29, symbol=expected_symbol)
 
     rng = random.Random(29)
     try:
@@ -88,7 +93,7 @@ def main() -> int:
             assert "paper_execution_enabled" in status
             assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
             assert checklist["state"] in {"green", "yellow", "red"}
-            assert bar["symbol"] == "BTCUSDT"
+            assert bar["symbol"] == expected_symbol
 
             if idx % 3 == 2:
                 if rng.random() < 0.5:
@@ -97,7 +102,7 @@ def main() -> int:
                         lambda: start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url),
                     )
                 else:
-                    binance = restart(binance, lambda: start_binance(binance_port, seed=29))
+                    binance = restart(binance, lambda: start_binance(binance_port, seed=29, symbol=expected_symbol))
                 time.sleep(0.5)
 
     finally:

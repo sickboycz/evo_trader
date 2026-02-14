@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+from engine_py.policy.symbols import validate_btc_stable_symbol
 from sidecars.binance.client import BinanceRestClient
 from sidecars.binance.config import BinanceConfig, from_env
 from sidecars.redact import redact_mapping
@@ -403,10 +404,12 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
             payload = stream.status()
             payload["mode"] = "ws"
             payload["policy"] = config.policy
+            payload["symbol"] = stream.symbol
             return payload
         return {
             "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
             "policy": config.policy,
+            "symbol": getattr(stream, "symbol", config.trading_symbol),
             "started": True,
             "ws_state": "N/A",
             "staleness_s": None,
@@ -456,18 +459,22 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
 
 def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     client = BinanceRestClient(config)
+    base, quote = validate_btc_stable_symbol(args.symbol, config.stable_quotes)
 
     summary: dict[str, Any] = {
         "mode": args.mode,
         "symbol": args.symbol,
         "interval": args.interval,
         "policy": config.policy,
+        "trading_pair": {"base": base, "quote": quote},
         "config": redact_mapping(
             {
                 "venue_mode": config.venue_mode,
                 "execution_mode": config.execution_mode,
                 "live_trading_enabled": config.live_trading_enabled,
                 "binance_marketdata_only": config.binance_marketdata_only,
+                "trading_symbol": config.trading_symbol,
+                "stablecoin_quotes": ",".join(config.stable_quotes),
                 "api_base_url": config.api_base_url,
                 "ws_base_url": args.ws_base_url or config.ws_base_url,
             }
@@ -539,7 +546,7 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Binance sidecar runtime stream")
     parser.add_argument("--mode", default="synthetic", choices=["synthetic", "replay", "ws"])
-    parser.add_argument("--symbol", default="BTCUSDT")
+    parser.add_argument("--symbol", default="")
     parser.add_argument("--interval", default="1m")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--start-ts", default="2026-01-01T00:00:00Z")
@@ -559,6 +566,8 @@ def main() -> int:
     args = parser.parse_args()
 
     config = from_env(args.env_file)
+    args.symbol = args.symbol.strip().upper() or config.trading_symbol
+    validate_btc_stable_symbol(args.symbol, config.stable_quotes)
 
     if args.self_check:
         code, summary = run_self_check(args, config)

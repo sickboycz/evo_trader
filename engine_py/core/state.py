@@ -75,6 +75,8 @@ class EngineState:
     execution_mode: str = "local_paper"
     live_trading_enabled: bool = False
     binance_marketdata_only: bool = True
+    trading_symbol: str = "BTCUSDT"
+    stablecoin_quotes: list[str] = field(default_factory=lambda: ["USDT", "USDC", "FDUSD", "TUSD", "BUSD", "DAI"])
     binance_ws_state: str = "UNKNOWN"
     binance_staleness_s: float | None = None
     binance_reconnects_total: int = 0

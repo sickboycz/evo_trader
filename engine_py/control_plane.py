@@ -29,6 +29,7 @@ class ControlPlaneState:
         self.venue_mode = os.environ.get("VENUE_MODE", "market_data_only").strip()
         self.execution_mode = os.environ.get("EXECUTION_MODE", "local_paper").strip()
         self.live_trading_enabled = os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"}
+        self.trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
 
     def _load_ops(self) -> dict:
         return load_state(self.ops_state_path)
@@ -222,6 +223,7 @@ class ControlPlaneState:
                 "venue_mode": self.venue_mode,
                 "execution_mode": self.execution_mode,
                 "binance_marketdata_only": True,
+                "trading_symbol": self.trading_symbol,
             },
             "updated_at": self._now_ts(),
         }

@@ -6,6 +6,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from sidecars.binance.config import from_env
+
 
 def _get(url: str) -> dict:
     with urllib.request.urlopen(url, timeout=5) as response:
@@ -20,6 +22,7 @@ def _post(url: str, payload: dict) -> dict:
 
 
 def main() -> int:
+    expected_symbol = from_env("config/runtime.env").trading_symbol
     artifact_dir = Path("outputs/smoke_replay")
     ops_state = Path("outputs/ops/state_runtime_tests.json")
 
@@ -52,6 +55,8 @@ def main() -> int:
             "8016",
             "--seed",
             "13",
+            "--symbol",
+            expected_symbol,
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -93,7 +98,7 @@ def main() -> int:
 
         bar1 = _get("http://127.0.0.1:8016/next_bar")
         bar2 = _get("http://127.0.0.1:8016/next_bar")
-        assert bar1["symbol"] == "BTCUSDT"
+        assert bar1["symbol"] == expected_symbol
         assert bar1["ts"] != bar2["ts"]
         assert bar1["close"] != bar2["close"]
 

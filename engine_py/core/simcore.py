@@ -14,6 +14,7 @@ from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
 from engine_py.execution.fill_models import ExecutionConfig, MarketBar, OrderIntent
 from engine_py.execution.router import ExecutionRouter, make_limit_intent
+from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
 
 
 class DeterministicIdGen:
@@ -80,6 +81,11 @@ class Engine:
 
         self._strategy_hysteresis = max(0.0, strategy_hysteresis)
         self._strategy_min_hold_steps = max(0, strategy_min_hold_steps)
+        stable_quotes = parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", ""))
+        trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
+        validate_btc_stable_symbol(trading_symbol, stable_quotes)
+        self._trading_symbol = trading_symbol
+        self._stable_quotes = stable_quotes
 
         family = Family(id=self.idgen.next("family"), name="Core Family")
         state_node = StateNode(id=self.idgen.next("state"), name="Core State", family_id=family.id)
@@ -89,7 +95,7 @@ class Engine:
             state_id=state_node.id,
             farm_type="core",
             eth_unlocked=True,
-            holding=Holding(symbol="BTCUSDT", qty=0.0, avg_price=0.0),
+            holding=Holding(symbol=self._trading_symbol, qty=0.0, avg_price=0.0),
         )
         settlement = Settlement(
             village_id=self.idgen.next("village"),
@@ -110,6 +116,8 @@ class Engine:
             execution_mode=os.environ.get("EXECUTION_MODE", "local_paper").strip(),
             live_trading_enabled=os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"},
             binance_marketdata_only=os.environ.get("BINANCE_MARKETDATA_ONLY", "1").strip().lower() in {"1", "true", "yes", "on"},
+            trading_symbol=self._trading_symbol,
+            stablecoin_quotes=list(self._stable_quotes),
         )
         if self.state.venue_mode == "market_data_only" and self.state.execution_mode != "local_paper":
             raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
@@ -147,6 +155,8 @@ class Engine:
                     "execution_mode": self.state.execution_mode,
                     "binance_marketdata_only": self.state.binance_marketdata_only,
                     "live_trading_enabled": self.state.live_trading_enabled,
+                    "trading_symbol": self._trading_symbol,
+                    "stablecoin_quotes": list(self._stable_quotes),
                 },
             }
         )
@@ -361,7 +371,7 @@ class Engine:
                 else:
                     intent = OrderIntent(
                         farm_id=self.state.farms[0].id,
-                        symbol="BTCUSDT",
+                        symbol=self._trading_symbol,
                         side="BUY" if desired_sign > 0 else "SELL",
                         qty=0.01,
                         submitted_step=self.state.step,
