@@ -1,0 +1,23 @@
+{
+  "preset_id": "GROWTH",
+  "label": "Growth Mandate",
+  "description": "Higher research/scouting, lower risk aversion. Venture allowed at max cap.",
+  "policy": {
+    "tax_rate": 0.05,
+    "budget_research": 0.25,
+    "budget_scouting": 0.15,
+    "budget_enforcement": 0.05,
+    "budget_automation": 0.05,
+    "risk_aversion": 1,
+    "venture_cap": 0.08,
+    "admission_strictness": 0.45,
+    "split_tolerance": 0.75
+  },
+  "personality_bias": {
+    "stability_bias": -0.2,
+    "growth_bias": 0.8,
+    "innovation_bias": 0.5,
+    "centralization_bias": -0.1,
+    "admission_bias": 0.2
+  }
+}

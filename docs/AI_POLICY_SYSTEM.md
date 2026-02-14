@@ -16,6 +16,14 @@ Policy Engine v1 defines a bounded policy vector `pi` and updates it determinist
 
 Budget fields are constrained to sum to `1.0`.
 
+## Preset Library
+- Presets are stored in `engine_py/policy/presets/*.json`.
+- Presets validate against `protocol/schemas/policy_preset.schema.json`.
+- Engine bootstrap can load a preset with:
+  - `POLICY_PRESET_ID=<PRESET_NAME>`
+  - optional `POLICY_PRESET_DIR=<path>`
+- Preset policies are deterministically coerced into bounded engine policy space before use.
+
 ## Bounded Deltas
 Per generation, candidate policies are constrained by:
 - `tax_step=1` grid step

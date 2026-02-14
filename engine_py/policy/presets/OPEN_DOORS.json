@@ -1,0 +1,23 @@
+{
+  "preset_id": "OPEN_DOORS",
+  "label": "Open Doors",
+  "description": "Low admission strictness; growth via immigration; enforcement kept high to prevent free-rider collapse.",
+  "policy": {
+    "tax_rate": 0.05,
+    "budget_research": 0.15,
+    "budget_scouting": 0.1,
+    "budget_enforcement": 0.2,
+    "budget_automation": 0.05,
+    "risk_aversion": 2,
+    "venture_cap": 0.05,
+    "admission_strictness": 0.3,
+    "split_tolerance": 0.5
+  },
+  "personality_bias": {
+    "stability_bias": 0.2,
+    "growth_bias": 0.5,
+    "innovation_bias": 0.2,
+    "centralization_bias": 0.0,
+    "admission_bias": 0.8
+  }
+}

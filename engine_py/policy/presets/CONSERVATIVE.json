@@ -1,0 +1,23 @@
+{
+  "preset_id": "CONSERVATIVE",
+  "label": "Conservative Stewardship",
+  "description": "Low turnover, low risk. Strong enforcement and modest automation. Venture strictly capped.",
+  "policy": {
+    "tax_rate": 0.08,
+    "budget_research": 0.1,
+    "budget_scouting": 0.05,
+    "budget_enforcement": 0.2,
+    "budget_automation": 0.15,
+    "risk_aversion": 4,
+    "venture_cap": 0.02,
+    "admission_strictness": 0.75,
+    "split_tolerance": 0.25
+  },
+  "personality_bias": {
+    "stability_bias": 0.9,
+    "growth_bias": -0.2,
+    "innovation_bias": -0.3,
+    "centralization_bias": 0.2,
+    "admission_bias": -0.6
+  }
+}

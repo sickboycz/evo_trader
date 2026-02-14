@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PolicyPreset",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "preset_id",
+    "label",
+    "policy"
+  ],
+  "properties": {
+    "preset_id": {
+      "type": "string"
+    },
+    "label": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tax_rate",
+        "budget_research",
+        "budget_scouting",
+        "budget_enforcement",
+        "budget_automation",
+        "risk_aversion",
+        "venture_cap",
+        "admission_strictness",
+        "split_tolerance"
+      ],
+      "properties": {
+        "tax_rate": {
+          "type": "number",
+          "enum": [
+            0.02,
+            0.05,
+            0.08,
+            0.12
+          ]
+        },
+        "budget_research": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.4,
+          "multipleOf": 0.05
+        },
+        "budget_scouting": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.4,
+          "multipleOf": 0.05
+        },
+        "budget_enforcement": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.4,
+          "multipleOf": 0.05
+        },
+        "budget_automation": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 0.4,
+          "multipleOf": 0.05
+        },
+        "risk_aversion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "venture_cap": {
+          "type": "number",
+          "enum": [
+            0.02,
+            0.05,
+            0.08
+          ]
+        },
+        "admission_strictness": {
+          "type": "number",
+          "enum": [
+            0.3,
+            0.45,
+            0.6,
+            0.75
+          ]
+        },
+        "split_tolerance": {
+          "type": "number",
+          "enum": [
+            0.0,
+            0.25,
+            0.5,
+            0.75,
+            1.0
+          ]
+        }
+      }
+    },
+    "personality_bias": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stability_bias": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "growth_bias": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "innovation_bias": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "centralization_bias": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "admission_bias": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        }
+      }
+    }
+  }
+}

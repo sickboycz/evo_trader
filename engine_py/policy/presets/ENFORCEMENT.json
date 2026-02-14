@@ -1,0 +1,23 @@
+{
+  "preset_id": "ENFORCEMENT",
+  "label": "Law & Order",
+  "description": "Strong enforcement to suppress free-riding and exploit behaviors; conservative venture.",
+  "policy": {
+    "tax_rate": 0.08,
+    "budget_research": 0.1,
+    "budget_scouting": 0.05,
+    "budget_enforcement": 0.3,
+    "budget_automation": 0.1,
+    "risk_aversion": 3,
+    "venture_cap": 0.02,
+    "admission_strictness": 0.75,
+    "split_tolerance": 0.25
+  },
+  "personality_bias": {
+    "stability_bias": 0.7,
+    "growth_bias": -0.1,
+    "innovation_bias": -0.2,
+    "centralization_bias": 0.6,
+    "admission_bias": -0.5
+  }
+}

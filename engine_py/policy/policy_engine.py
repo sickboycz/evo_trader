@@ -355,6 +355,42 @@ def apply_delta_constraints(prev: PolicyVector, proposal: PolicyVector, cfg: Pol
     return cfg.default_policy()
 
 
+def coerce_policy_vector_to_bounds(policy: PolicyVector, config: PolicyConfig | None = None) -> PolicyVector:
+    cfg = config or PolicyConfig()
+    tax_rate = min(cfg.tax_rate_grid, key=lambda x: abs(x - float(policy.tax_rate)))
+    venture_cap = min(cfg.venture_cap_grid, key=lambda x: abs(x - float(policy.venture_cap)))
+    admission = min(cfg.admission_strictness_grid, key=lambda x: abs(x - float(policy.admission_strictness)))
+    split_tol = min(cfg.split_tolerance_grid, key=lambda x: abs(x - float(policy.split_tolerance)))
+    risk = max(0, min(4, int(policy.risk_aversion)))
+    budget_vec = [
+        max(0.0, min(0.4, float(policy.budget_research))),
+        max(0.0, min(0.4, float(policy.budget_scouting))),
+        max(0.0, min(0.4, float(policy.budget_enforcement))),
+        max(0.0, min(0.4, float(policy.budget_automation))),
+    ]
+    total = sum(budget_vec)
+    if total <= 0.0:
+        budget_vec = [0.25, 0.25, 0.25, 0.25]
+    else:
+        budget_vec = [value / total for value in budget_vec]
+    budget_vec = _snap_budget_vector_to_schema(budget_vec)
+
+    out = PolicyVector(
+        tax_rate=float(tax_rate),
+        budget_research=round(float(budget_vec[0]), 6),
+        budget_scouting=round(float(budget_vec[1]), 6),
+        budget_enforcement=round(float(budget_vec[2]), 6),
+        budget_automation=round(float(budget_vec[3]), 6),
+        risk_aversion=risk,
+        venture_cap=float(venture_cap),
+        admission_strictness=float(admission),
+        split_tolerance=float(split_tol),
+    )
+    if policy_within_bounds(out, cfg):
+        return out
+    return cfg.default_policy()
+
+
 def _roi_bundle(roi_estimates: dict[str, float]) -> tuple[float, float]:
     mu_r = max(0.0, float(roi_estimates.get("mu_R", 0.0)))
     mu_s = max(0.0, float(roi_estimates.get("mu_S", 0.0)))

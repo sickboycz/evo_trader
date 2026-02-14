@@ -1,0 +1,23 @@
+{
+  "preset_id": "ROBOTOCRACY",
+  "label": "Robocracy Program",
+  "description": "Automation investment to reduce admin drag. Higher tax funds automation. Admission stricter.",
+  "policy": {
+    "tax_rate": 0.12,
+    "budget_research": 0.1,
+    "budget_scouting": 0.05,
+    "budget_enforcement": 0.1,
+    "budget_automation": 0.35,
+    "risk_aversion": 2,
+    "venture_cap": 0.05,
+    "admission_strictness": 0.75,
+    "split_tolerance": 0.75
+  },
+  "personality_bias": {
+    "stability_bias": 0.4,
+    "growth_bias": 0.3,
+    "innovation_bias": 0.2,
+    "centralization_bias": 0.4,
+    "admission_bias": -0.3
+  }
+}

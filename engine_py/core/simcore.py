@@ -42,10 +42,12 @@ from engine_py.policy.policy_engine import (
     PolicyVector,
     apply_delta_constraints,
     choose_policy,
+    coerce_policy_vector_to_bounds,
     derived_farm_limits_for_risk,
     normalize_reason_codes,
     policy_reasons_to_english,
 )
+from engine_py.policy.preset_library import get_policy_preset
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
 from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, volatility
 from engine_py.scoring.state_score import GoScoreInputs, compute_go_score
@@ -211,6 +213,11 @@ class Engine:
         self._policy_generation_index = 0
         self._policy_current = self._policy_config.default_policy()
         self._policy_reason_codes: list[str] = ["BOOTSTRAP"]
+        preset_id = os.environ.get("POLICY_PRESET_ID", "").strip().upper()
+        if preset_id:
+            preset = get_policy_preset(preset_id, policy_config=self._policy_config)
+            self._policy_current = coerce_policy_vector_to_bounds(preset.policy, config=self._policy_config)
+            self._policy_reason_codes = ["DEFAULT_POLICY"]
         self._farm_exposure_caps = {"CORE_BTC": 1.0, "ADAPTIVE": 1.0, "VENTURE": 1.0}
         self._roi_means = {"mu_R": 0.15, "mu_S": 0.12, "mu_E": 0.10, "mu_A": 0.08}
         self._roi_sigmas = {"sigma_R": 0.10, "sigma_S": 0.10, "sigma_E": 0.10, "sigma_A": 0.10}

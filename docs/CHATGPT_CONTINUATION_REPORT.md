@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.9.1
+Version: 1.9.2
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `14658de`
-- Focus delivered: strict policy-decision schema alignment (v1.0), bounded reason-code normalization, and schema-compliant policy artifact payloads
+- Baseline before this patch: `9bbbc7f`
+- Focus delivered: policy preset library import + validation + deterministic bootstrap integration (`POLICY_PRESET_ID`)
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -217,6 +217,17 @@ Implications:
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
   - Added plain-text policy formatting helpers:
     - tax, budget split, risk posture, venture cap, reason bullets
+- `engine_py/policy/preset_library.py` (v1.9.2)
+  - Added deterministic preset library loader/validator
+  - Validates presets against `protocol/schemas/policy_preset.schema.json`
+  - Provides `load_policy_presets`, `get_policy_preset`, `list_policy_preset_ids`
+- `engine_py/policy/presets/*.json` + `engine_py/policy/presets/README.md` (v1.9.2)
+  - Imported preset set:
+    - `BALANCED`, `CONSERVATIVE`, `GROWTH`, `INNOVATION`
+    - `ENFORCEMENT`, `ROBOTOCRACY`, `OPEN_DOORS`, `HARD_BORDERS`
+- `engine_py/core/simcore.py` (v1.9.2)
+  - Bootstrap support for `POLICY_PRESET_ID` (+ optional `POLICY_PRESET_DIR`)
+  - Preset policies are coerced into bounded engine policy space deterministically
 
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`

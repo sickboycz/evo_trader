@@ -1,0 +1,23 @@
+{
+  "preset_id": "HARD_BORDERS",
+  "label": "Hard Borders",
+  "description": "High admission strictness; internal consolidation; good for crisis-heavy eras.",
+  "policy": {
+    "tax_rate": 0.08,
+    "budget_research": 0.1,
+    "budget_scouting": 0.05,
+    "budget_enforcement": 0.2,
+    "budget_automation": 0.1,
+    "risk_aversion": 3,
+    "venture_cap": 0.02,
+    "admission_strictness": 0.75,
+    "split_tolerance": 0.25
+  },
+  "personality_bias": {
+    "stability_bias": 0.8,
+    "growth_bias": -0.1,
+    "innovation_bias": -0.2,
+    "centralization_bias": 0.2,
+    "admission_bias": -0.8
+  }
+}
