@@ -1,40 +1,32 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/schemas/policy_decision.schema.json",
   "title": "PolicyDecision",
   "type": "object",
+  "additionalProperties": false,
   "required": [
     "schema_version",
-    "source",
-    "ts",
+    "run_id",
+    "state_id",
     "sim_day",
     "generation_index",
-    "advisory_only",
-    "applied",
-    "reasons",
-    "summary",
-    "previous_policy",
-    "selected_policy",
-    "derived_farm_limits"
+    "sim_ts_iso",
+    "policy",
+    "constraints",
+    "reasons"
   ],
   "properties": {
-    "schema_version": {"type": "string", "const": "1.0.0"},
-    "source": {"type": "string", "enum": ["policy_engine", "council_suggestion"]},
-    "ts": {"type": "string", "format": "date-time"},
-    "sim_day": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
-    "generation_index": {"type": "integer", "minimum": 0},
-    "advisory_only": {"type": "boolean"},
-    "applied": {"type": "boolean"},
-    "reasons": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-    "summary": {"type": "string", "minLength": 1},
-    "metrics": {"type": "object"},
-    "roi_estimates": {"type": "object"},
-    "previous_policy": {"$ref": "#/$defs/policyVector"},
-    "selected_policy": {"$ref": "#/$defs/policyVector"},
-    "derived_farm_limits": {"$ref": "#/$defs/derivedFarmLimits"}
-  },
-  "$defs": {
-    "policyVector": {
+    "schema_version": { "type": "string", "enum": ["1.0"] },
+    "run_id": { "type": "string" },
+    "state_id": { "type": "string", "description": "Deterministic state id, e.g. st_000001" },
+
+    "sim_day": { "type": "string", "description": "YYYY-MM-DD in sim time" },
+    "generation_index": { "type": "integer", "minimum": 0 },
+    "sim_ts_iso": { "type": "string", "description": "ISO timestamp for the generation boundary" },
+
+    "policy": {
       "type": "object",
+      "additionalProperties": false,
       "required": [
         "tax_rate",
         "budget_research",
@@ -47,40 +39,105 @@
         "split_tolerance"
       ],
       "properties": {
-        "tax_rate": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "budget_research": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "budget_scouting": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "budget_enforcement": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "budget_automation": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "risk_aversion": {"type": "integer", "minimum": 0, "maximum": 4},
-        "venture_cap": {"type": "number", "enum": [0.02, 0.05, 0.08]},
-        "admission_strictness": {"type": "number", "enum": [0.3, 0.45, 0.6, 0.75]},
-        "split_tolerance": {"type": "number", "enum": [0.0, 0.25, 0.5, 0.75, 1.0]}
-      },
-      "allOf": [
-        {
+        "tax_rate": {
+          "type": "number",
+          "enum": [0.02, 0.05, 0.08, 0.12]
+        },
+        "budget_research": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
+        "budget_scouting": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
+        "budget_enforcement": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
+        "budget_automation": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
+
+        "risk_aversion": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "venture_cap": { "type": "number", "enum": [0.02, 0.05, 0.08] },
+        "admission_strictness": { "type": "number", "enum": [0.30, 0.45, 0.60, 0.75] },
+        "split_tolerance": { "type": "number", "enum": [0.0, 0.25, 0.5, 0.75, 1.0] }
+      }
+    },
+
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "budget_sum",
+        "budget_sum_max",
+        "max_delta_per_generation",
+        "derived_farm_limits"
+      ],
+      "properties": {
+        "budget_sum": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "budget_sum_max": { "type": "number", "const": 1.0 },
+
+        "max_delta_per_generation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tax_step", "budgets_l1", "risk_step", "venture_step", "admission_step", "split_step"],
           "properties": {
-            "budget_research": {"type": "number"},
-            "budget_scouting": {"type": "number"},
-            "budget_enforcement": {"type": "number"},
-            "budget_automation": {"type": "number"}
+            "tax_step": { "type": "integer", "const": 1 },
+            "budgets_l1": { "type": "number", "const": 0.10 },
+            "risk_step": { "type": "integer", "const": 1 },
+            "venture_step": { "type": "integer", "const": 1 },
+            "admission_step": { "type": "integer", "const": 1 },
+            "split_step": { "type": "integer", "const": 1 }
+          }
+        },
+
+        "derived_farm_limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["core", "adaptive", "venture"],
+          "properties": {
+            "core": { "$ref": "#/$defs/FarmLimits" },
+            "adaptive": { "$ref": "#/$defs/FarmLimits" },
+            "venture": { "$ref": "#/$defs/FarmLimits" }
           }
         }
-      ],
-      "additionalProperties": false
+      }
     },
-    "derivedFarmLimits": {
-      "type": "object",
-      "required": ["core_cap", "adaptive_cap", "venture_cap", "core_trades", "hysteresis"],
-      "properties": {
-        "core_cap": {"type": "number", "minimum": 0.0},
-        "adaptive_cap": {"type": "number", "minimum": 0.0},
-        "venture_cap": {"type": "number", "minimum": 0.0},
-        "core_trades": {"type": "integer", "minimum": 0},
-        "hysteresis": {"type": "number", "minimum": 0.0}
-      },
-      "additionalProperties": false
+
+    "reasons": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ReasonCode" },
+      "minItems": 1,
+      "description": "Human-readable reason codes; must be rendered via presenter (no raw JSON in UI)."
+    },
+
+    "notes": {
+      "type": "string",
+      "description": "Plain English summary line (optional). Must not contain raw JSON."
     }
   },
-  "additionalProperties": false
+
+  "$defs": {
+    "FarmLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exposure_cap", "trades_per_day", "hysteresis_delta"],
+      "properties": {
+        "exposure_cap": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "trades_per_day": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "hysteresis_delta": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+
+    "ReasonCode": {
+      "type": "string",
+      "enum": [
+        "DEFAULT_POLICY",
+        "DD_BREACH",
+        "TURNOVER_HIGH",
+        "FEE_DRAG_HIGH",
+        "SLIPPAGE_DRAG_HIGH",
+        "VENTURE_QUARANTINED",
+        "FOOD_SECURITY_LOW",
+        "DATA_DEGRADED",
+        "DATA_STALE",
+        "DRIFT_YELLOW",
+        "DRIFT_RED",
+        "POPULATION_DECLINE",
+        "ADMISSION_PRESSURE",
+        "ADMIN_DRAG_HIGH"
+      ]
+    }
+  }
 }

@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.9.0
+Version: 1.9.1
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `d78588c`
-- Focus delivered: deterministic bounded policy engine, council policy suggestions (advisory-first), policy events, and policy decision artifacts/schema validation
+- Baseline before this patch: `14658de`
+- Focus delivered: strict policy-decision schema alignment (v1.0), bounded reason-code normalization, and schema-compliant policy artifact payloads
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -203,6 +203,13 @@ Implications:
   - Council daily loop now writes bounded policy suggestions and advisory summary
 - `protocol/schemas/policy_decision.schema.json`
   - Added schema for policy decision artifacts
+- `protocol/schemas/policy_decision.schema.json` (v1.9.1 tightening)
+  - Updated to strict required structure:
+    - `schema_version=1.0`
+    - `run_id`, `state_id`, `sim_day`, `generation_index`, `sim_ts_iso`
+    - `policy`, `constraints`, `reasons`, optional `notes`
+  - Enforced reason enum set and strict `additionalProperties=false`
+  - Enforced policy budget shape (`0..0.4`, `multipleOf 0.05`, sum constraints)
 - `engine_py/export/validate.py` + `protocol/schemas/manifest.schema.json`
   - Validator/manifest integration for `policy_decisions_dir`
 - `engine_py/control_plane.py`

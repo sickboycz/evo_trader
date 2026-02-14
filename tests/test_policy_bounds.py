@@ -31,8 +31,14 @@ def test_policy_bounds() -> None:
 
     assert policy_within_bounds(selected, cfg)
     assert abs(selected.budget_sum() - 1.0) <= 1e-6
-    assert abs(selected.tax_rate - prev.tax_rate) <= 0.02
+    old_tax_idx = min(range(len(cfg.tax_rate_grid)), key=lambda i: abs(cfg.tax_rate_grid[i] - prev.tax_rate))
+    new_tax_idx = min(range(len(cfg.tax_rate_grid)), key=lambda i: abs(cfg.tax_rate_grid[i] - selected.tax_rate))
+    assert abs(new_tax_idx - old_tax_idx) <= cfg.tax_step
     assert abs(selected.risk_aversion - prev.risk_aversion) <= 1
+    assert selected.budget_research <= 0.4
+    assert selected.budget_scouting <= 0.4
+    assert selected.budget_enforcement <= 0.4
+    assert selected.budget_automation <= 0.4
     assert abs(selected.budget_research - prev.budget_research) + abs(selected.budget_scouting - prev.budget_scouting) + abs(
         selected.budget_enforcement - prev.budget_enforcement
     ) + abs(selected.budget_automation - prev.budget_automation) <= 0.10 + 1e-9

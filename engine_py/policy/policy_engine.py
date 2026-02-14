@@ -45,7 +45,7 @@ class PolicyVector:
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    tax_rate_grid: tuple[float, ...] = (0.08, 0.10, 0.12, 0.14, 0.16, 0.18, 0.20)
+    tax_rate_grid: tuple[float, ...] = (0.02, 0.05, 0.08, 0.12)
     venture_cap_grid: tuple[float, ...] = (0.02, 0.05, 0.08)
     admission_strictness_grid: tuple[float, ...] = (0.30, 0.45, 0.60, 0.75)
     split_tolerance_grid: tuple[float, ...] = (0.0, 0.25, 0.50, 0.75, 1.0)
@@ -102,6 +102,23 @@ DERIVED_FARM_LIMITS_TABLE: dict[int, DerivedFarmLimits] = {
     4: DerivedFarmLimits(core_cap=0.40, adaptive_cap=0.35, venture_cap=0.25, core_trades=2, hysteresis=0.35),
 }
 
+ALLOWED_REASON_CODES: set[str] = {
+    "DEFAULT_POLICY",
+    "DD_BREACH",
+    "TURNOVER_HIGH",
+    "FEE_DRAG_HIGH",
+    "SLIPPAGE_DRAG_HIGH",
+    "VENTURE_QUARANTINED",
+    "FOOD_SECURITY_LOW",
+    "DATA_DEGRADED",
+    "DATA_STALE",
+    "DRIFT_YELLOW",
+    "DRIFT_RED",
+    "POPULATION_DECLINE",
+    "ADMISSION_PRESSURE",
+    "ADMIN_DRAG_HIGH",
+}
+
 
 def derived_farm_limits_for_risk(risk_aversion: int) -> DerivedFarmLimits:
     rho = max(0, min(4, int(risk_aversion)))
@@ -124,19 +141,41 @@ def policy_l1_distance(a: PolicyVector, b: PolicyVector) -> float:
 
 def policy_reasons_to_english(reason_codes: list[str]) -> list[str]:
     mapping = {
-        "UTILITY_MAX": "Selected highest utility policy within bounds.",
-        "INERTIA_APPLIED": "Policy inertia penalty discouraged abrupt changes.",
+        "DEFAULT_POLICY": "Policy remains on bounded default posture.",
         "DD_BREACH": "Drawdown pressure favors tighter risk.",
         "TURNOVER_HIGH": "Turnover above target favors fewer trades.",
         "FEE_DRAG_HIGH": "Execution drag favors reducing trade churn.",
+        "SLIPPAGE_DRAG_HIGH": "Slippage drag favors reducing market impact.",
+        "VENTURE_QUARANTINED": "Venture quarantine pressure favors tighter risk.",
         "FOOD_SECURITY_LOW": "Low food security shifts emphasis to resilience.",
         "DATA_DEGRADED": "Frequent degraded data incidents tighten posture.",
-        "NO_CHANGE": "Previous policy remained optimal under constraints.",
+        "DATA_STALE": "Stale data incidents favor defensive controls.",
+        "DRIFT_YELLOW": "Drift watch suggests caution.",
+        "DRIFT_RED": "Drift alert suggests defensive posture.",
+        "POPULATION_DECLINE": "Population decline favors stability-first policy.",
+        "ADMISSION_PRESSURE": "Admission pressure requires tighter controls.",
+        "ADMIN_DRAG_HIGH": "Administrative drag favors operational tightening.",
     }
     out: list[str] = []
     for code in reason_codes:
         out.append(mapping.get(code, code.replace("_", " ").title()))
     return out
+
+
+def normalize_reason_codes(reason_codes: list[str]) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in reason_codes:
+        code = str(raw).strip().upper()
+        if code not in ALLOWED_REASON_CODES:
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        deduped.append(code)
+    if deduped:
+        return deduped
+    return ["DEFAULT_POLICY"]
 
 
 def _sorted_unique(values: list[PolicyVector]) -> list[PolicyVector]:
@@ -215,7 +254,7 @@ def _budget_candidates(prev: PolicyVector, cfg: PolicyConfig) -> list[tuple[floa
                 continue
             proposal[src] -= transfer
             proposal[dst] += transfer
-            if min(proposal) < -1e-12 or max(proposal) > 1.0 + 1e-12:
+            if min(proposal) < -1e-12 or max(proposal) > 0.4 + 1e-12:
                 continue
             if abs(sum(proposal) - 1.0) > 1e-6:
                 continue
@@ -245,9 +284,37 @@ def policy_within_bounds(policy: PolicyVector, cfg: PolicyConfig) -> bool:
     ]
     if min(budgets) < -1e-9:
         return False
+    if max(budgets) > 0.4 + 1e-9:
+        return False
     if abs(sum(budgets) - 1.0) > 1e-6:
         return False
+    for value in budgets:
+        units = value * 20.0
+        if abs(units - round(units)) > 1e-6:
+            return False
     return True
+
+
+def _snap_budget_vector_to_schema(target: list[float]) -> list[float]:
+    best: tuple[float, tuple[int, int, int, int]] | None = None
+    for u0 in range(0, 9):
+        for u1 in range(0, 9):
+            for u2 in range(0, 9):
+                u3 = 20 - u0 - u1 - u2
+                if u3 < 0 or u3 > 8:
+                    continue
+                units = (u0, u1, u2, u3)
+                values = [u / 20.0 for u in units]
+                score = (
+                    abs(values[0] - target[0])
+                    + abs(values[1] - target[1])
+                    + abs(values[2] - target[2])
+                    + abs(values[3] - target[3])
+                )
+                if best is None or score < best[0] - 1e-12 or (abs(score - best[0]) <= 1e-12 and units < best[1]):
+                    best = (score, units)
+    assert best is not None
+    return [best[1][0] / 20.0, best[1][1] / 20.0, best[1][2] / 20.0, best[1][3] / 20.0]
 
 
 def apply_delta_constraints(prev: PolicyVector, proposal: PolicyVector, cfg: PolicyConfig) -> PolicyVector:
@@ -264,12 +331,13 @@ def apply_delta_constraints(prev: PolicyVector, proposal: PolicyVector, cfg: Pol
     if l1 > cfg.budgets_l1 and l1 > 0:
         scale = cfg.budgets_l1 / l1
         delta = [d * scale for d in delta]
-    budget_new = [max(0.0, budget_prev[i] + delta[i]) for i in range(4)]
+    budget_new = [max(0.0, min(0.4, budget_prev[i] + delta[i])) for i in range(4)]
     total = sum(budget_new)
     if total <= 0:
         budget_new = [0.25, 0.25, 0.25, 0.25]
     else:
         budget_new = [value / total for value in budget_new]
+    budget_new = _snap_budget_vector_to_schema(budget_new)
 
     out = PolicyVector(
         tax_rate=min(tax_choices, key=lambda x: abs(x - proposal.tax_rate)),
@@ -378,7 +446,7 @@ def choose_policy(
             candidates.append(candidate)
     candidates = _sorted_unique(candidates)
     if not candidates:
-        return prev_policy, ["NO_CHANGE"]
+        return prev_policy, ["DEFAULT_POLICY"]
 
     best: PolicyVector | None = None
     best_score = -1e18
@@ -392,7 +460,19 @@ def choose_policy(
             if _policy_sort_key(candidate) < _policy_sort_key(best):
                 best = candidate
     chosen = best if best is not None else prev_policy
-    reasons = ["UTILITY_MAX", "INERTIA_APPLIED"]
-    if chosen == prev_policy:
-        reasons.append("NO_CHANGE")
-    return chosen, reasons
+    reason_codes: list[str] = []
+    if float(recent_metrics.get("mdd", recent_metrics.get("max_drawdown", 0.0))) >= 0.10:
+        reason_codes.append("DD_BREACH")
+    if float(recent_metrics.get("turnover", recent_metrics.get("turnover_trades_per_day", 0.0))) >= 8.0:
+        reason_codes.append("TURNOVER_HIGH")
+    if float(recent_metrics.get("fee_drag", 0.0)) >= 0.003:
+        reason_codes.append("FEE_DRAG_HIGH")
+    if float(recent_metrics.get("slippage_drag", 0.0)) >= 0.003:
+        reason_codes.append("SLIPPAGE_DRAG_HIGH")
+    if float(recent_metrics.get("food_security_index", 1.0)) < 1.0:
+        reason_codes.append("FOOD_SECURITY_LOW")
+    if float(recent_metrics.get("data_degraded_count", 0.0)) >= 2.0:
+        reason_codes.append("DATA_DEGRADED")
+    if float(recent_metrics.get("data_stale_count", 0.0)) >= 1.0:
+        reason_codes.append("DATA_STALE")
+    return chosen, normalize_reason_codes(reason_codes)

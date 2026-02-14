@@ -43,6 +43,7 @@ from engine_py.policy.policy_engine import (
     apply_delta_constraints,
     choose_policy,
     derived_farm_limits_for_risk,
+    normalize_reason_codes,
     policy_reasons_to_english,
 )
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
@@ -1521,37 +1522,64 @@ class Engine:
     def _policy_set_payload(
         self,
         *,
-        source: str,
-        previous_policy: PolicyVector,
         selected_policy: PolicyVector,
         derived_limits: dict[str, Any],
         reasons: list[str],
         sim_day: str,
-        advisory_only: bool,
-        applied: bool,
-        metrics: dict[str, Any],
-        roi_estimates: dict[str, Any],
+        notes: str | None = None,
     ) -> dict[str, Any]:
+        state_id = self.state.states[0].id if self.state.states else "state_unknown"
+        max_delta = {
+            "tax_step": int(self._policy_config.tax_step),
+            "budgets_l1": float(self._policy_config.budgets_l1),
+            "risk_step": int(self._policy_config.risk_step),
+            "venture_step": int(self._policy_config.venture_step),
+            "admission_step": int(self._policy_config.admission_step),
+            "split_step": int(self._policy_config.split_step),
+        }
+        core_trades = int(derived_limits.get("core_trades", self._farm_daily_budgets.get("CORE_BTC", 0)))
+        adaptive_trades = int(self._farm_daily_budgets.get("ADAPTIVE", 0))
+        venture_trades = int(self._farm_daily_budgets.get("VENTURE", 0))
+        hysteresis = float(derived_limits.get("hysteresis", self._farm_hysteresis_delta))
+        normalized_reasons = normalize_reason_codes(reasons)
         return {
-            "schema_version": "1.0.0",
-            "source": source,
-            "ts": self._ts(),
+            "schema_version": "1.0",
+            "run_id": self.state.run_id,
+            "state_id": state_id,
             "sim_day": sim_day,
             "generation_index": int(self._policy_generation_index),
-            "advisory_only": bool(advisory_only),
-            "applied": bool(applied),
-            "summary": (
+            "sim_ts_iso": self._ts(),
+            "policy": selected_policy.to_dict(),
+            "constraints": {
+                "budget_sum": round(selected_policy.budget_sum(), 6),
+                "budget_sum_max": 1.0,
+                "max_delta_per_generation": max_delta,
+                "derived_farm_limits": {
+                    "core": {
+                        "exposure_cap": float(derived_limits.get("core_cap", 1.0)),
+                        "trades_per_day": core_trades,
+                        "hysteresis_delta": hysteresis,
+                    },
+                    "adaptive": {
+                        "exposure_cap": float(derived_limits.get("adaptive_cap", 1.0)),
+                        "trades_per_day": adaptive_trades,
+                        "hysteresis_delta": hysteresis,
+                    },
+                    "venture": {
+                        "exposure_cap": float(derived_limits.get("venture_cap", 1.0)),
+                        "trades_per_day": venture_trades,
+                        "hysteresis_delta": hysteresis,
+                    },
+                },
+            },
+            "reasons": normalized_reasons,
+            "notes": (notes or "").strip()
+            or (
                 "Policy set to "
                 f"risk_aversion={selected_policy.risk_aversion}, "
                 f"venture_cap={selected_policy.venture_cap:.2%}, "
                 f"tax_rate={selected_policy.tax_rate:.2%}"
             ),
-            "reasons": list(reasons) if reasons else ["NO_CHANGE"],
-            "metrics": dict(metrics),
-            "roi_estimates": dict(roi_estimates),
-            "previous_policy": previous_policy.to_dict(),
-            "selected_policy": selected_policy.to_dict(),
-            "derived_farm_limits": dict(derived_limits),
         }
 
     def _run_generation_policy_update(self) -> dict[str, Any]:
@@ -1572,16 +1600,10 @@ class Engine:
         derived_limits = self._apply_policy_runtime(selected)
         reason_text = policy_reasons_to_english(reasons)
         policy_payload = self._policy_set_payload(
-            source="policy_engine",
-            previous_policy=previous,
             selected_policy=selected,
             derived_limits=derived_limits,
             reasons=reasons,
             sim_day=self._current_sim_day(),
-            advisory_only=False,
-            applied=True,
-            metrics=metrics,
-            roi_estimates=roi_estimates,
         )
         self._write_policy_decision_artifact(
             self._current_sim_day(),
@@ -1803,18 +1825,12 @@ class Engine:
 
         reason_text = policy_reasons_to_english(reason_codes)
         council_payload = self._policy_set_payload(
-            source="council_suggestion",
-            previous_policy=previous_policy,
             selected_policy=selected_policy,
             derived_limits=derived_limits,
             reasons=reason_codes,
             sim_day=day,
-            advisory_only=not applied,
-            applied=applied,
-            metrics=metrics,
-            roi_estimates=self._roi_estimates_payload(),
+            notes=suggestion.summary,
         )
-        council_payload["summary"] = suggestion.summary
         self._write_policy_decision_artifact(
             day,
             self._policy_generation_index,

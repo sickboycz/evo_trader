@@ -13,6 +13,7 @@ from engine_py.policy.policy_engine import (
     apply_delta_constraints,
     choose_policy,
     derived_farm_limits_for_risk,
+    normalize_reason_codes,
     policy_reasons_to_english,
     policy_within_bounds,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "apply_delta_constraints",
     "choose_policy",
     "derived_farm_limits_for_risk",
+    "normalize_reason_codes",
     "policy_reasons_to_english",
     "policy_within_bounds",
 ]

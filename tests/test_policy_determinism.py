@@ -12,7 +12,7 @@ def test_policy_determinism_and_tie_break() -> None:
 
     assert a == b
     assert reasons_a == reasons_b
-    assert a.tax_rate == 0.10
+    assert a.tax_rate == 0.08
     assert a.risk_aversion == 1
     assert a.venture_cap == 0.02
     assert a.admission_strictness == 0.45

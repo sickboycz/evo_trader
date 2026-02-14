@@ -11,6 +11,7 @@ class CouncilSuggestConfig:
     mdd_breach: float = 0.10
     turnover_high: float = 8.0
     fee_drag_high: float = 0.0030
+    slippage_drag_high: float = 0.0030
     food_security_low: float = 1.0
     degraded_incidents_high: int = 2
 
@@ -42,6 +43,7 @@ def suggest_policy_adjustment(
     mdd = float(yesterday_metrics.get("max_drawdown", 0.0))
     turnover = float(yesterday_metrics.get("turnover_trades_per_day", 0.0))
     fee_drag = float(yesterday_metrics.get("fee_drag", 0.0))
+    slippage_drag = float(yesterday_metrics.get("slippage_drag", 0.0))
     food_security = float(yesterday_metrics.get("food_security_index", 1.0))
     degraded_count = int(yesterday_metrics.get("data_degraded_count", 0))
 
@@ -60,6 +62,10 @@ def suggest_policy_adjustment(
     if fee_drag >= scfg.fee_drag_high:
         risk_up = True
         reasons.append("FEE_DRAG_HIGH")
+
+    if slippage_drag >= scfg.slippage_drag_high:
+        risk_up = True
+        reasons.append("SLIPPAGE_DRAG_HIGH")
 
     if degraded_count >= scfg.degraded_incidents_high:
         risk_up = True
@@ -99,7 +105,7 @@ def suggest_policy_adjustment(
     )
     bounded = apply_delta_constraints(prev_policy, proposal, cfg)
     if not reasons:
-        reasons = ["NO_CHANGE"]
+        reasons = ["DEFAULT_POLICY"]
 
     summary = (
         "Council suggests "
