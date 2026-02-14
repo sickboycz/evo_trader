@@ -1,134 +1,159 @@
 # ChatGPT Continuation Report
-Version: 2.0.0
+Version: 2.1.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `19bb15d`
-- Focus delivered: v2.0 multi-symbol adaptive era primitives (BTC+ETH), deterministic drift gate, settlement ladder/admin load coupling, multi-symbol calibration artifacts, and operator/UI reporting fields
+- Baseline before this patch: `7c0863b`
+- Focus delivered: curated universe expansion, multi-symbol drift gate v2, symbol-level stale handling, Unity deep presenter panels, policy preset runtime display wiring, and calibration batch artifacts
 
 ## 2) Policy Locked In (This Cycle)
 - `VENUE_MODE=market_data_only`
 - `EXECUTION_MODE=local_paper`
 - `LIVE_TRADING_ENABLED=0`
 - `BINANCE_MARKETDATA_ONLY=1`
-- Binance usage remains public market-data only (no private endpoints, no orders, no brokers)
+- No Binance private endpoints, no orders, no brokers
 
-## 3) v2.0 Scope Delivered
+## 3) v2.1 Scope Delivered
 
-### Controlled multi-symbol universe
-- `engine_py/core/simcore.py`
-  - Added universe controls:
-    - `UNIVERSE_MODE=btc_only|btc_eth|curated_list`
-    - `CURATED_SYMBOLS`
-    - `MAX_SYMBOLS`
-    - `ETH_UNLOCK_POPULATION`
-  - Added deterministic active-symbol selection per tick.
-  - Added graceful symbol-missing handling with `SYMBOL_DATA_MISSING` incident.
-  - Added symbol-aware bar generation, routing, and per-farm symbol-aware NAV updates.
-  - Added core split surface (`core_allocation_split`) without introducing non-farm traders.
-- `engine_py/execution/fill_models.py`
-  - `MarketBar` now carries `symbol`.
-- `engine_py/execution/router.py`
-  - Added `on_bars(...)` for symbol-aware fills and symbol-consistent holding updates.
+### Curated universe governance
 - `engine_py/policy/symbols.py`
-  - Added multi-symbol helpers:
-    - `validate_stable_symbol_with_allowlist(...)`
-    - `parse_symbol_list(...)`
-    - `DEFAULT_MULTISYMBOL_ALLOWLIST=(BTC, ETH)`
-
-### Drift/suitability gate
-- `engine_py/drift/metrics.py`
-  - Added deterministic drift report API:
-    - regime distance (JSD)
-    - feature PSI
-    - BTC/ETH correlation drift
-    - normalized `drift_score` and `drift_state` (`GREEN|YELLOW|RED`)
-  - Added minimum-sample guard to prevent early drift thrash.
-  - Added JSON+Markdown drift report export.
-- `engine_py/core/simcore.py`
-  - Added rolling drift buffers and per-day drift artifact writes.
-  - Added drift gate overrides:
-    - `YELLOW`: tighten exposure/budgets
-    - `RED`: defensive clamp, tighter risk posture, venture hard-limited
-  - Added incident events for drift gate transitions.
-- `engine_py/control_plane.py`
-  - `/status` now surfaces:
-    - `drift_state`
-    - active symbols
-    - core split
-    - settlement/admin snapshots
-  - Drift payload loader now supports daily drift directory fallback.
-
-### Settlement ladder + admin capacity coupling
-- `engine_py/core/state.py`
-  - Added deterministic settlement structures:
-    - `Village`, `Town`, `City`
-  - Added runtime fields for:
-    - settlement counts
-    - admin load/capacity
-    - maintenance multiplier
-- `engine_py/core/simcore.py`
-  - Deterministic family grouping into village→town→city ladder.
-  - Emitted: `VILLAGE_FORMED`, `TOWN_FORMED`, `CITY_FORMED`.
-  - Added desk-slot derived outputs (quant/risk/ops) and admin-load-driven maintenance multiplier.
-
-### Sidecar and runtime policy coupling
+  - Added governed curated policy controls:
+    - `DEFAULT_CURATED_BASE_ALLOWLIST`
+    - `CURATED_POLICY_STRICT|PERMISSIVE`
+    - `parse_allowlist(...)`
+    - `validate_symbol_for_curated_policy(...)`
 - `sidecars/binance/config.py`
-  - Added policy/env support for:
-    - `UNIVERSE_MODE`
-    - `CURATED_SYMBOLS`
-    - `MAX_SYMBOLS`
-  - Kept market-data-only posture and live-trading lock.
-- `sidecars/binance/app.py`
-  - Added `--symbols` parsing and status field `symbols_available`.
-  - Updated symbol validation for BTC-only vs BTC/ETH modes.
-  - `/status` now includes symbol availability for orchestration.
+  - Added env policy fields:
+    - `base_allowlist`, `quote_allowlist`, `curated_policy`
+  - Validation now enforces strict/permissive behavior with stablecoin quote constraints
 - `scripts/validate_runtime_config.py`
-  - Extended policy checks for universe mode and curated symbol constraints.
+  - Added validation for `BASE_ALLOWLIST`, `QUOTE_ALLOWLIST`, `CURATED_POLICY`
+- `config/runtime.env.example`
+  - Added:
+    - `BASE_ALLOWLIST`
+    - `QUOTE_ALLOWLIST`
+    - `CURATED_POLICY`
+    - `DEFAULT_PRESET`
 
-### Calibration multi-symbol outputs
-- `engine_py/calibration/exec_calibrate.py`
-  - Added multi-mode calibration summary generation:
-    - `outputs/calibration/calibration_summary_multi.json`
-    - `outputs/calibration/recommended_defaults_multi.json`
-  - Includes mode-level recommended defaults, safe universes, and recommended drift thresholds.
+### Deterministic active symbol selection
+- `engine_py/core/simcore.py`
+  - Deterministic active-set logic when `MAX_SYMBOLS < CURATED_SYMBOLS`:
+    - core priority first (`BTC`, then unlocked `ETH`)
+    - remaining slots selected via deterministic eligibility scoring from past-only OHLC-derived signals
+      - realized volatility
+      - range/friction
+      - jump/tail frequency
+  - Added `active_symbol_scores` surface in state/tick payload.
 
-### Export/validation and smoke artifacts
-- `engine_py/export/smoke_artifacts.py`
-  - Added drift directory artifact writes and manifest references.
-- `protocol/schemas/manifest.schema.json`
-- `engine_py/export/validate.py`
-  - Added optional manifest support for `drift_dir`.
+### Sidecar multi-stream + symbol-level status
+- `sidecars/binance/app.py`
+  - Added `MultiSymbolStream` wrapper with multi-symbol orchestration.
+  - `--symbols` support with deterministic ordering.
+  - `/status` now includes:
+    - `symbols_available`
+    - `symbol_status` (per-symbol feed data)
+    - aggregate worst-case feed quality
+  - `/next_bar` supports optional `?symbol=...`.
+- `engine_py/control_plane.py`
+  - Passes through symbol-level binance status fields.
+  - Core-aware feed interpretation for status freeze semantics.
 
-### Unity presenter updates (plain text only)
+### Engine symbol-level stale behavior
+- `engine_py/core/simcore.py`
+  - Added symbol-level feed state tracking:
+    - `symbol_feed_quality`, `disabled_symbols`
+  - If core symbol stale/down (`BTC`/`ETH`) -> freeze.
+  - If non-core stale/down -> disable symbol and emit:
+    - `SYMBOL_DISABLED_STALE`
+    - `SYMBOL_REENABLED` on recovery.
+
+### Drift gate v2 (multi-symbol)
+- `engine_py/drift/metrics.py`
+  - Extended drift report to multi-symbol aggregate + per-symbol metrics:
+    - per-symbol regime JSD
+    - per-symbol PSI
+    - vol-ratio penalty
+    - correlation drift via matrix Frobenius distance
+  - Deterministic normalized score:
+    - `drift_score = w_jsd*jsd + w_psi*psi + w_corr*corr + w_vol_ratio*vol_ratio`
+  - Added top contributors and per-symbol drift states.
+- `engine_py/core/simcore.py`
+  - Drift actions:
+    - `DRIFT_RED_CORE`: defensive clamp, tighter risk, venture cap clamp
+    - `DRIFT_RED_SYMBOL`: disable non-core symbol without freezing core path
+    - `DRIFT_RECOVERED`: emitted on symbol/aggregate recovery
+  - Daily drift artifacts now include per-symbol details and top contributors.
+
+### Era mechanics (lightweight)
+- `engine_py/core/simcore.py`
+  - Added deterministic era fields:
+    - `era_index`, `era_name`
+  - Added day-level symbol coverage + non-red streak tracking.
+  - Emits `ERA_SHIFT` to `OPTIMIZATION` when curated symbols are observed and drift is stable for required days.
+
+### Policy preset wiring (runtime display)
+- `engine_py/core/simcore.py`
+  - `DEFAULT_PRESET` fallback integrated (if `POLICY_PRESET_ID` not set).
+  - `policy_preset_name` surfaced into runtime state/tick payload.
+  - `POLICY_SET` payload now includes `preset_name`.
+- `engine_py/control_plane.py`
+  - `/status.policy_runtime.preset_name` exposed for UI.
+
+### Unity deep presenter layer (plain text only)
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
-  - Added helpers for:
-    - active symbols
-    - core BTC/ETH split
-    - drift traffic light + reason
-    - settlement counts
-    - admin load + maintenance multiplier
+  - Added deep panel formatters:
+    - Drift panel summary
+    - Settlements/Admin panel summary
+    - Farm panel row with symbol exposures and gate state
+    - Policy panel summary (preset + reasons)
+    - Calibration panel summary (safe universes + drift thresholds)
 - `unity_client/Assets/Scripts/TraderHudPresenter.cs`
-  - Updated default status line to include symbols, drift, and settlement posture.
+  - Updated default status string to include symbols/drift/settlement posture.
+- `scripts/check_unity_no_raw_json.py`
+  - Added stricter JSON-like string detection.
+
+### Calibration batch runner (v2.1)
+- `engine_py/calibration/exec_calibrate.py`
+  - Multi-mode calibration now covers:
+    - `btc_only`
+    - `btc_eth`
+    - `curated_list_small` (`BTC,ETH,SOL`)
+    - `curated_list_medium` (`BTC,ETH,SOL,BNB,XRP`)
+  - Added distributions and incident/drift stats in mode outputs.
+  - Added new artifacts:
+    - `recommended_drift_thresholds.json`
+    - `safe_universes.json`
+- `scripts/calibration_batch_v21.py`
+  - Added dedicated batch runner wrapper.
+- `Makefile`
+  - Added `make calibrate_batch`.
+
+### Schema and validation
+- `protocol/schemas/policy_decision.schema.json`
+  - Budget fields moved from `multipleOf` to explicit enum grid (stable validator behavior across toolchains).
 
 ## 4) New/Updated Tests
 - Added:
-  - `tests/test_symbol_universe_modes.py`
-  - `tests/test_core_trade_budget_stable_multi.py`
-  - `tests/test_drift_score_deterministic.py`
-  - `tests/test_drift_gate_behavior.py`
-  - `tests/test_settlement_grouping_deterministic.py`
-  - `tests/test_admin_capacity_affects_maintenance.py`
+  - `tests/test_curated_symbol_allowlist_strict.py`
+  - `tests/test_active_symbol_selection_deterministic.py`
+  - `tests/test_multisymbol_feed_quality_aggregation.py`
+  - `tests/test_drift_multisymbol_deterministic.py`
+  - `tests/test_symbol_drop_on_stale_noncore.py`
+  - `tests/test_unity_presenters_no_json_strings.py`
 - Updated:
-  - `tests/test_runtime_policy_config.py` (btc_eth mode acceptance path)
   - `tests/test_binance_sidecar.py`
   - `tests/test_binance_signing.py`
+  - `tests/test_runtime_policy_config.py`
+  - `tests/test_drift_gate_behavior.py`
+  - `scripts/runtime_tests.py` integration smoke coverage
 
 ## 5) Docs Updated
-- `docs/ops/EXECUTION_CALIBRATION.md`
-- `docs/ops/MODE_SWITCH.md`
+- `README.md`
 - `config/runtime.env.example`
+- `docs/ops/MODE_SWITCH.md`
+- `docs/ops/EXECUTION_CALIBRATION.md`
+- `docs/ops/DATA_OUTAGE.md`
 - `docs/CHATGPT_CONTINUATION_REPORT.md`
 
 ## 6) Verified Commands (current pass)
@@ -140,9 +165,9 @@ make verify_all
 ```
 
 ## 7) Remaining Work Candidates
-1. Expand curated-list phase beyond BTC/ETH with explicit base allowlist governance and extra coverage.
-2. Move synthetic multi-symbol assumptions to live sidecar multi-stream orchestration if needed.
-3. Add deeper Unity panel bindings for settlement/admin/drift components in scene wiring.
+1. Add richer Unity scene wiring to bind deep panel presenter outputs directly to live control-plane payloads.
+2. Add explicit persisted drift reference datasets per universe mode for stricter weather matching.
+3. Extend sidecar live WS multi-stream resiliency testing with long-run reconnect churn and per-symbol fault injection.
 
 ## 8) Continuation Rule
 - After each commit, update this report with scope, validation, and next actions.

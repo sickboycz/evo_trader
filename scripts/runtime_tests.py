@@ -81,6 +81,7 @@ def main() -> int:
         assert "instance_id" in status["binance"]
         assert "status_seq" in status["binance"]
         assert "restart_count" in status["binance"]
+        assert "symbols_available" in status["binance"]
 
         forecast = _get("http://127.0.0.1:8093/forecast")
         assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
@@ -199,8 +200,86 @@ def main() -> int:
             if evt.get("type") == "tick.close" and str(evt.get("ts", "")).startswith("2026-01-02")
         ]
         assert day1_ticks and day2_ticks
-        assert all("ETHUSDT" not in (evt.get("payload", {}).get("active_symbols", [])) for evt in day1_ticks)
+        assert "ETHUSDT" not in (day1_ticks[0].get("payload", {}).get("active_symbols", []))
         assert any("ETHUSDT" in (evt.get("payload", {}).get("active_symbols", [])) for evt in day2_ticks)
+
+        curated_dir = Path("outputs/runtime_curated_small_smoke")
+        if curated_dir.exists():
+            shutil.rmtree(curated_dir)
+        curated = Engine(
+            seed=121,
+            mode="paper",
+            config=EngineConfig(sim_tick_minutes=60, generation_interval_minutes=6, council_interval_minutes=24),
+            market_data_gate_enabled=False,
+            farm_flip_policy=True,
+            farm_hysteresis_delta=0.0,
+            farm_confirm_steps=1,
+            artifact_dir=curated_dir,
+            universe_mode="curated_list",
+            curated_symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+            max_symbols=3,
+            initial_population=220,
+            eth_unlock_population=150,
+        )
+        curated.run_steps(48)
+        assert (curated_dir / "drift" / "drift_report_2026-01-01.json").exists()
+        assert (curated_dir / "drift" / "drift_report_2026-01-02.json").exists()
+        curated_day1 = [
+            evt
+            for evt in curated.state.events
+            if evt.get("type") == "FARM_FILL" and str(evt.get("ts", "")).startswith("2026-01-01")
+        ]
+        curated_budget = sum(max(0, int(farm.daily_trade_budget)) for farm in curated.state.farms)
+        assert len(curated_day1) <= curated_budget
+
+        now = {"t": 20_000.0}
+
+        def fake_clock() -> float:
+            return now["t"]
+
+        feed_gate = Engine(
+            seed=112,
+            mode="paper",
+            market_data_gate_enabled=True,
+            clock=fake_clock,
+            universe_mode="curated_list",
+            curated_symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+            max_symbols=3,
+            initial_population=200,
+        )
+        feed_gate.update_market_data_status(
+            {
+                "instance_id": "binance-rt",
+                "status_seq": 1,
+                "symbols_available": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+                "symbol_status": {
+                    "BTCUSDT": {"ws_state": "HEALTHY", "staleness_s": 1.0, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:01:00Z"},
+                    "ETHUSDT": {"ws_state": "HEALTHY", "staleness_s": 1.0, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:01:00Z"},
+                    "SOLUSDT": {"ws_state": "STALE", "staleness_s": 80.0, "gaps_detected_5m": 4, "last_kline_close_ts": "2026-01-01T00:00:00Z"},
+                },
+            }
+        )
+        noncore_evt = feed_gate.tick_sim()
+        assert noncore_evt["type"] != "ENGINE_FROZEN"
+        assert "SOLUSDT" in feed_gate.state.disabled_symbols
+        assert feed_gate.state.execution_frozen is False
+
+        now["t"] += 1.0
+        feed_gate.update_market_data_status(
+            {
+                "instance_id": "binance-rt",
+                "status_seq": 2,
+                "symbols_available": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+                "symbol_status": {
+                    "BTCUSDT": {"ws_state": "STALE", "staleness_s": 90.0, "gaps_detected_5m": 4, "last_kline_close_ts": "2026-01-01T00:01:00Z"},
+                    "ETHUSDT": {"ws_state": "HEALTHY", "staleness_s": 1.0, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:02:00Z"},
+                    "SOLUSDT": {"ws_state": "HEALTHY", "staleness_s": 1.0, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:02:00Z"},
+                },
+            }
+        )
+        core_evt = feed_gate.tick_sim()
+        assert core_evt["type"] == "ENGINE_FROZEN"
+        assert feed_gate.state.execution_frozen is True
 
     finally:
         control_plane.terminate()

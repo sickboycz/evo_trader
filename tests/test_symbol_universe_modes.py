@@ -25,7 +25,7 @@ def test_curated_universe_rejects_non_allowlisted_base() -> None:
             seed=303,
             market_data_gate_enabled=False,
             universe_mode="curated_list",
-            curated_symbols=["SOLUSDT", "BTCUSDT"],
+            curated_symbols=["DOGEUSDT", "BTCUSDT"],
         )
         raised = False
     except ValueError:

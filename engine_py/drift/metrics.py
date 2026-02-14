@@ -108,6 +108,40 @@ def _correlation(xs: list[float], ys: list[float]) -> float:
     return cov / math.sqrt(vx * vy)
 
 
+def _correlation_matrix(returns_by_symbol: dict[str, list[float]], symbols: list[str]) -> list[list[float]]:
+    matrix: list[list[float]] = []
+    for s_left in symbols:
+        row: list[float] = []
+        for s_right in symbols:
+            if s_left == s_right:
+                row.append(1.0)
+            else:
+                row.append(_correlation(returns_by_symbol.get(s_left, []), returns_by_symbol.get(s_right, [])))
+        matrix.append(row)
+    return matrix
+
+
+def _frobenius_distance(a: list[list[float]], b: list[list[float]]) -> float:
+    if not a or not b:
+        return 0.0
+    rows = min(len(a), len(b))
+    cols = min(len(a[0]), len(b[0])) if rows > 0 else 0
+    total = 0.0
+    for i in range(rows):
+        for j in range(cols):
+            diff = float(a[i][j]) - float(b[i][j])
+            total += diff * diff
+    return math.sqrt(max(0.0, total))
+
+
+def _state_from_score(score: float, *, green_threshold: float, red_threshold: float) -> str:
+    if score >= red_threshold:
+        return "RED"
+    if score >= green_threshold:
+        return "YELLOW"
+    return "GREEN"
+
+
 def compute_drift_report(
     reference_returns_by_symbol: dict[str, list[float]],
     current_returns_by_symbol: dict[str, list[float]],
@@ -115,6 +149,10 @@ def compute_drift_report(
     green_threshold: float = 0.35,
     red_threshold: float = 0.70,
     min_samples: int = 30,
+    w_jsd: float = 0.35,
+    w_psi: float = 0.30,
+    w_corr: float = 0.25,
+    w_vol_ratio: float = 0.10,
 ) -> dict:
     symbols = sorted(set(reference_returns_by_symbol.keys()) | set(current_returns_by_symbol.keys()))
     if not symbols:
@@ -128,6 +166,8 @@ def compute_drift_report(
 
     js_scores: list[float] = []
     psi_scores: list[float] = []
+    vol_ratio_scores: list[float] = []
+    per_symbol: dict[str, dict] = {}
     min_required = max(1, int(min_samples))
     for symbol in symbols:
         ref = list(reference_returns_by_symbol.get(symbol, []))
@@ -141,42 +181,95 @@ def compute_drift_report(
                 "metrics": {"js_divergence": 0.0, "psi": 0.0, "correlation_drift": 0.0},
                 "symbols": symbols,
             }
-        js_scores.append(js_divergence(_regime_distribution(ref), _regime_distribution(cur)))
+        jsd_symbol = js_divergence(_regime_distribution(ref), _regime_distribution(cur))
         ref_bins, cur_bins = _feature_bins(ref, cur, bins=5)
-        psi_scores.append(population_stability_index(ref_bins, cur_bins))
+        psi_symbol = population_stability_index(ref_bins, cur_bins)
+        ref_std = _safe_std(ref)
+        cur_std = _safe_std(cur)
+        ratio = cur_std / max(ref_std, 1e-9)
+        vol_ratio_penalty = min(1.0, abs(math.log(max(ratio, 1e-9))) / math.log(2.0))
+        js_scores.append(jsd_symbol)
+        psi_scores.append(psi_symbol)
+        vol_ratio_scores.append(vol_ratio_penalty)
+        symbol_score = max(
+            0.0,
+            min(
+                1.0,
+                w_jsd * min(1.0, jsd_symbol / 0.08)
+                + w_psi * min(1.0, psi_symbol / 0.20)
+                + w_vol_ratio * vol_ratio_penalty,
+            ),
+        )
+        per_symbol[symbol] = {
+            "js_divergence": round(jsd_symbol, 6),
+            "psi": round(psi_symbol, 6),
+            "vol_ratio_penalty": round(vol_ratio_penalty, 6),
+            "drift_score": round(symbol_score, 6),
+            "drift_state": _state_from_score(symbol_score, green_threshold=green_threshold, red_threshold=red_threshold),
+        }
 
-    corr_baseline = 0.0
-    corr_current = 0.0
-    if "BTCUSDT" in reference_returns_by_symbol and "ETHUSDT" in reference_returns_by_symbol:
-        corr_baseline = _correlation(reference_returns_by_symbol["BTCUSDT"], reference_returns_by_symbol["ETHUSDT"])
-    if "BTCUSDT" in current_returns_by_symbol and "ETHUSDT" in current_returns_by_symbol:
-        corr_current = _correlation(current_returns_by_symbol["BTCUSDT"], current_returns_by_symbol["ETHUSDT"])
-    corr = correlation_drift(corr_baseline, corr_current)
+    corr_baseline_matrix = _correlation_matrix(reference_returns_by_symbol, symbols)
+    corr_current_matrix = _correlation_matrix(current_returns_by_symbol, symbols)
+    corr = _frobenius_distance(corr_baseline_matrix, corr_current_matrix) / max(1.0, math.sqrt(float(len(symbols) ** 2)))
 
     jsd = _safe_mean(js_scores)
     psi = _safe_mean(psi_scores)
-    drift_score = max(0.0, min(1.0, 0.45 * min(1.0, jsd / 0.08) + 0.35 * min(1.0, psi / 0.20) + 0.20 * min(1.0, corr / 0.25)))
+    vol_ratio_penalty = _safe_mean(vol_ratio_scores)
+    drift_score = max(
+        0.0,
+        min(
+            1.0,
+            w_jsd * min(1.0, jsd / 0.08)
+            + w_psi * min(1.0, psi / 0.20)
+            + w_corr * min(1.0, corr / 0.35)
+            + w_vol_ratio * vol_ratio_penalty,
+        ),
+    )
 
-    if drift_score >= red_threshold:
-        state = "RED"
-        reason = "market regime mismatch too high"
-    elif drift_score >= green_threshold:
-        state = "YELLOW"
-        reason = "market weather changed materially"
+    state = _state_from_score(drift_score, green_threshold=green_threshold, red_threshold=red_threshold)
+    top_symbol = max(per_symbol.items(), key=lambda item: (item[1]["drift_score"], item[0]))[0]
+    if state == "RED":
+        reason = f"market regime mismatch too high ({top_symbol})"
+    elif state == "YELLOW":
+        reason = f"market weather changed materially ({top_symbol})"
     else:
-        state = "GREEN"
         reason = "market weather aligned"
+    top_contributors = [
+        key
+        for key, _value in sorted(
+            {
+                "jsd": min(1.0, jsd / 0.08),
+                "psi": min(1.0, psi / 0.20),
+                "corr": min(1.0, corr / 0.35),
+                "vol_ratio": vol_ratio_penalty,
+            }.items(),
+            key=lambda item: (-item[1], item[0]),
+        )[:3]
+    ]
     return {
         "drift_state": state,
         "drift_score": round(drift_score, 6),
         "reason": reason,
-        "thresholds": {"green_threshold": green_threshold, "red_threshold": red_threshold},
+        "thresholds": {
+            "green_threshold": green_threshold,
+            "red_threshold": red_threshold,
+            "min_samples": min_required,
+            "weights": {
+                "jsd": round(w_jsd, 6),
+                "psi": round(w_psi, 6),
+                "corr": round(w_corr, 6),
+                "vol_ratio": round(w_vol_ratio, 6),
+            },
+        },
         "metrics": {
             "js_divergence": round(jsd, 6),
             "psi": round(psi, 6),
             "correlation_drift": round(corr, 6),
+            "vol_ratio_penalty": round(vol_ratio_penalty, 6),
         },
         "symbols": symbols,
+        "symbol_metrics": per_symbol,
+        "top_contributors": top_contributors,
     }
 
 
@@ -225,11 +318,26 @@ def export_drift_reports(path_json: Path, path_md: Path, report: dict) -> None:
         f"- Drift score: {report.get('drift_score', 0.0)}",
         f"- Reason: {report.get('reason', 'n/a')}",
         f"- Symbols: {', '.join(report.get('symbols', [])) or 'n/a'}",
+        f"- Top contributors: {', '.join(report.get('top_contributors', [])) or 'n/a'}",
         "",
         "## Metrics",
         f"- JSD: {report.get('metrics', {}).get('js_divergence', 0.0)}",
         f"- PSI: {report.get('metrics', {}).get('psi', 0.0)}",
         f"- Correlation drift: {report.get('metrics', {}).get('correlation_drift', 0.0)}",
+        f"- Vol ratio penalty: {report.get('metrics', {}).get('vol_ratio_penalty', 0.0)}",
         "",
     ]
+    symbol_metrics = report.get("symbol_metrics", {})
+    if isinstance(symbol_metrics, dict) and symbol_metrics:
+        lines.extend(["## Per Symbol", ""])
+        for symbol in sorted(symbol_metrics.keys()):
+            metrics = symbol_metrics.get(symbol, {})
+            lines.append(
+                f"- {symbol}: state={metrics.get('drift_state', 'UNKNOWN')} "
+                f"score={metrics.get('drift_score', 0.0)} "
+                f"jsd={metrics.get('js_divergence', 0.0)} "
+                f"psi={metrics.get('psi', 0.0)} "
+                f"vol_ratio={metrics.get('vol_ratio_penalty', 0.0)}"
+            )
+        lines.append("")
     path_md.write_text("\n".join(lines), encoding="utf-8")

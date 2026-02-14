@@ -3,6 +3,21 @@ from __future__ import annotations
 DEFAULT_STABLE_QUOTES: tuple[str, ...] = ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "DAI")
 DEFAULT_BASE_ALLOWLIST: tuple[str, ...] = ("BTC",)
 DEFAULT_MULTISYMBOL_ALLOWLIST: tuple[str, ...] = ("BTC", "ETH")
+DEFAULT_CURATED_BASE_ALLOWLIST: tuple[str, ...] = (
+    "BTC",
+    "ETH",
+    "SOL",
+    "BNB",
+    "XRP",
+    "ADA",
+    "LINK",
+    "DOT",
+    "AVAX",
+    "TRX",
+    "TON",
+)
+CURATED_POLICY_STRICT = "strict"
+CURATED_POLICY_PERMISSIVE = "permissive"
 
 
 def normalize_symbol(raw: str) -> str:
@@ -31,6 +46,24 @@ def parse_stable_quotes(raw: str | None) -> tuple[str, ...]:
 
     if not items:
         raise ValueError("STABLECOIN_QUOTES must include at least one symbol")
+    return tuple(items)
+
+
+def parse_allowlist(raw: str | None, *, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    value = (raw or "").strip()
+    if not value:
+        return tuple(item.strip().upper() for item in fallback if item and item.strip())
+    items: list[str] = []
+    for piece in value.split(","):
+        item = piece.strip().upper()
+        if not item:
+            continue
+        if not item.isalnum():
+            raise ValueError(f"invalid allowlist value: {item}")
+        if item not in items:
+            items.append(item)
+    if not items:
+        raise ValueError("allowlist must contain at least one value")
     return tuple(items)
 
 
@@ -70,6 +103,7 @@ def parse_symbol_list(
     *,
     stable_quotes: tuple[str, ...] = DEFAULT_STABLE_QUOTES,
     base_allowlist: tuple[str, ...] = DEFAULT_MULTISYMBOL_ALLOWLIST,
+    curated_policy: str = CURATED_POLICY_STRICT,
 ) -> tuple[str, ...]:
     value = (raw or "").strip()
     if not value:
@@ -77,7 +111,31 @@ def parse_symbol_list(
     items: list[str] = []
     for piece in value.split(","):
         symbol = normalize_symbol(piece)
-        validate_stable_symbol_with_allowlist(symbol, stable_quotes=stable_quotes, base_allowlist=base_allowlist)
+        validate_symbol_for_curated_policy(
+            symbol,
+            stable_quotes=stable_quotes,
+            base_allowlist=base_allowlist,
+            curated_policy=curated_policy,
+        )
         if symbol not in items:
             items.append(symbol)
     return tuple(items)
+
+
+def validate_symbol_for_curated_policy(
+    symbol: str,
+    *,
+    stable_quotes: tuple[str, ...] = DEFAULT_STABLE_QUOTES,
+    base_allowlist: tuple[str, ...] = DEFAULT_CURATED_BASE_ALLOWLIST,
+    curated_policy: str = CURATED_POLICY_STRICT,
+) -> tuple[str, str]:
+    policy = (curated_policy or CURATED_POLICY_STRICT).strip().lower()
+    base, quote = split_symbol(symbol, stable_quotes=stable_quotes)
+    if policy == CURATED_POLICY_PERMISSIVE:
+        return base, quote
+    if policy != CURATED_POLICY_STRICT:
+        raise ValueError("CURATED_POLICY must be strict|permissive")
+    allowed = {item.strip().upper() for item in base_allowlist if item and item.strip()}
+    if base not in allowed:
+        raise ValueError(f"symbol base must be in allowlist ({','.join(sorted(allowed))})")
+    return base, quote

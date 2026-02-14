@@ -10,20 +10,31 @@
      - `execution_frozen=true`
      - `frozen_reason=DATA_STALE`
      - `paper_execution_enabled=false`
-3. Confirm HUD behavior:
+3. Symbol-level semantics (v2.1):
+   - If any core symbol (`BTC`/`ETH`) is `STALE|DOWN`: engine freezes.
+   - If only non-core symbols are `STALE|DOWN`:
+     - engine does not freeze core execution
+     - stale symbols are removed from active set
+     - event emitted: `SYMBOL_DISABLED_STALE`
+   - When a previously stale symbol recovers:
+     - symbol can re-enter active set
+     - event emitted: `SYMBOL_REENABLED`
+4. Confirm HUD behavior:
    - DEGRADED: `DATA DEGRADED - RISK CLAMP ACTIVE`
    - STALE/DOWN: `EXECUTION FROZEN: DATA STALE`
    - Always show `last_market_bar_close_ts` and `staleness_s`
-4. Check sidecar heartbeat fields:
+5. Check sidecar heartbeat fields:
    - `binance.instance_id`
    - `binance.status_seq`
    - `binance.restart_count`
    - `binance.last_seen_wall_ts`
-5. If `instance_id` changes, verify `SIDECAR_RESTARTED` incident appears once.
-6. Restart Binance sidecar and wait for `feed_quality_state=HEALTHY|DEGRADED` with advancing closed klines.
-7. Confirm incidents:
+   - `binance.symbol_status` and `binance.symbols_available`
+6. If `instance_id` changes, verify `SIDECAR_RESTARTED` incident appears once.
+7. Restart Binance sidecar and wait for `feed_quality_state=HEALTHY|DEGRADED` with advancing closed klines.
+8. Confirm incidents:
    - `DATA_RECOVERED` after stale incident
    - `DATA_DEGRADED` / `DATA_HEALTHY` on degraded transitions
-8. If `market_data_ready=true` but engine is still frozen with `frozen_reason=SIM_STALL`, intervene and restart engine process.
-9. Re-run smoke replay validation.
-10. Document outage window and impact.
+   - `DRIFT_RED_CORE` / `DRIFT_RED_SYMBOL` / `DRIFT_RECOVERED` as applicable
+9. If `market_data_ready=true` but engine is still frozen with `frozen_reason=SIM_STALL`, intervene and restart engine process.
+10. Re-run smoke replay validation.
+11. Document outage window and impact.

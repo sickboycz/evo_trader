@@ -94,3 +94,68 @@ def test_runtime_policy_allows_eth_symbol_in_btc_eth_mode(monkeypatch, tmp_path)
     cfg = from_env(str(env))
     assert cfg.universe_mode == "btc_eth"
     assert cfg.trading_symbol == "ETHUSDT"
+
+
+def test_runtime_policy_curated_strict_rejects_non_allowlisted_base(monkeypatch, tmp_path) -> None:
+    env = tmp_path / "runtime.env"
+    env.write_text(
+        "VENUE_MODE=market_data_only\n"
+        "EXECUTION_MODE=local_paper\n"
+        "LIVE_TRADING_ENABLED=0\n"
+        "BINANCE_MARKETDATA_ONLY=1\n"
+        "UNIVERSE_MODE=curated_list\n"
+        "CURATED_POLICY=strict\n"
+        "BASE_ALLOWLIST=BTC,ETH\n"
+        "CURATED_SYMBOLS=BTCUSDT,DOGEUSDT\n"
+        "TRADING_SYMBOL=BTCUSDT\n",
+        encoding="utf-8",
+    )
+    for key in [
+        "VENUE_MODE",
+        "EXECUTION_MODE",
+        "LIVE_TRADING_ENABLED",
+        "BINANCE_MARKETDATA_ONLY",
+        "UNIVERSE_MODE",
+        "CURATED_POLICY",
+        "BASE_ALLOWLIST",
+        "CURATED_SYMBOLS",
+        "TRADING_SYMBOL",
+        "STABLECOIN_QUOTES",
+    ]:
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(ValueError):
+        from_env(str(env))
+
+
+def test_runtime_policy_curated_permissive_allows_non_allowlisted_base(monkeypatch, tmp_path) -> None:
+    env = tmp_path / "runtime.env"
+    env.write_text(
+        "VENUE_MODE=market_data_only\n"
+        "EXECUTION_MODE=local_paper\n"
+        "LIVE_TRADING_ENABLED=0\n"
+        "BINANCE_MARKETDATA_ONLY=1\n"
+        "UNIVERSE_MODE=curated_list\n"
+        "CURATED_POLICY=permissive\n"
+        "BASE_ALLOWLIST=BTC,ETH\n"
+        "CURATED_SYMBOLS=BTCUSDT,DOGEUSDT\n"
+        "TRADING_SYMBOL=BTCUSDT\n",
+        encoding="utf-8",
+    )
+    for key in [
+        "VENUE_MODE",
+        "EXECUTION_MODE",
+        "LIVE_TRADING_ENABLED",
+        "BINANCE_MARKETDATA_ONLY",
+        "UNIVERSE_MODE",
+        "CURATED_POLICY",
+        "BASE_ALLOWLIST",
+        "CURATED_SYMBOLS",
+        "TRADING_SYMBOL",
+        "STABLECOIN_QUOTES",
+    ]:
+        monkeypatch.delenv(key, raising=False)
+
+    cfg = from_env(str(env))
+    assert cfg.universe_mode == "curated_list"
+    assert "DOGEUSDT" in cfg.curated_symbols

@@ -22,6 +22,9 @@ def test_market_data_only_blocks_private_endpoint_calls() -> None:
         universe_mode="btc_only",
         curated_symbols=(),
         max_symbols=2,
+        base_allowlist=("BTC", "ETH"),
+        quote_allowlist=("USDT", "USDC"),
+        curated_policy="strict",
     )
     client = BinanceRestClient(config)
 

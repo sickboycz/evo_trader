@@ -43,10 +43,10 @@
           "type": "number",
           "enum": [0.02, 0.05, 0.08, 0.12]
         },
-        "budget_research": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
-        "budget_scouting": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
-        "budget_enforcement": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
-        "budget_automation": { "type": "number", "minimum": 0.0, "maximum": 0.4, "multipleOf": 0.05 },
+        "budget_research": { "type": "number", "enum": [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4] },
+        "budget_scouting": { "type": "number", "enum": [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4] },
+        "budget_enforcement": { "type": "number", "enum": [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4] },
+        "budget_automation": { "type": "number", "enum": [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4] },
 
         "risk_aversion": { "type": "integer", "minimum": 0, "maximum": 4 },
         "venture_cap": { "type": "number", "enum": [0.02, 0.05, 0.08] },

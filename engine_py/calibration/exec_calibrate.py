@@ -61,6 +61,8 @@ def _run_point_for_mode(
     point: ExecCalibPoint,
     universe_mode: str,
     initial_population: int,
+    curated_symbols: tuple[str, ...] | None = None,
+    max_symbols: int | None = None,
 ) -> dict:
     engine = Engine(
         seed=seed,
@@ -68,6 +70,8 @@ def _run_point_for_mode(
         market_data_gate_enabled=False,
         universe_mode=universe_mode,
         initial_population=initial_population,
+        curated_symbols=curated_symbols,
+        max_symbols=max_symbols,
         execution_config=ExecutionConfig(
             maker_fee_bps=point.maker_fee_bps,
             taker_fee_bps=point.taker_fee_bps,
@@ -85,10 +89,17 @@ def _run_point_for_mode(
 
     nav_curve = [100_000.0]
     notional: list[float] = []
+    go_scores: list[float] = []
+    drift_state_distribution: dict[str, int] = {"GREEN": 0, "YELLOW": 0, "RED": 0}
     for event in engine.state.events:
         if event.get("type") == "tick.close":
             payload = event.get("payload", {})
             nav_curve.append(float(payload.get("sim_nav", nav_curve[-1])))
+            go_scores.append(float(payload.get("go_score_current", 0.0)))
+            drift_state = str(payload.get("drift_state", "GREEN")).upper()
+            if drift_state not in drift_state_distribution:
+                drift_state_distribution[drift_state] = 0
+            drift_state_distribution[drift_state] += 1
         if event.get("type") == "FARM_FILL":
             payload = event.get("payload", {})
             notional.append(float(payload.get("notional", 0.0)))
@@ -102,6 +113,11 @@ def _run_point_for_mode(
     fee_drag = engine.state.total_fees_paid / max(nav_end, 1.0)
     slippage_drag = engine.state.total_slippage_paid / max(nav_end, 1.0)
     stability = gm - vol - dd - turn
+    incidents = {
+        "data_stale": len([evt for evt in engine.state.events if evt.get("type") == "DATA_STALE"]),
+        "data_degraded": len([evt for evt in engine.state.events if evt.get("type") == "DATA_DEGRADED"]),
+        "feed_frozen": len([evt for evt in engine.state.events if evt.get("type") == "ENGINE_FROZEN"]),
+    }
 
     return {
         "seed": seed,
@@ -116,6 +132,10 @@ def _run_point_for_mode(
         "slippage_drag": round(slippage_drag, 8),
         "death_waves": _death_waves(nav_curve),
         "stability_score": round(stability, 6),
+        "go_score_end": round(go_scores[-1], 6) if go_scores else 0.0,
+        "go_score_median": round(_median(go_scores), 6) if go_scores else 0.0,
+        "incident_counts": incidents,
+        "drift_state_distribution": drift_state_distribution,
     }
 
 
@@ -202,8 +222,11 @@ def _run_mode_summary(
     seeds: list[int],
     steps: int,
     points: list[ExecCalibPoint],
+    universe_mode: str,
+    curated_symbols: tuple[str, ...] | None = None,
+    max_symbols: int | None = None,
+    initial_population: int = 120,
 ) -> dict:
-    initial_population = 200 if mode == "btc_eth" else 120
     rows: list[dict] = []
     for point in points:
         runs = [
@@ -211,8 +234,10 @@ def _run_mode_summary(
                 seed=seed,
                 steps=steps,
                 point=point,
-                universe_mode=mode,
+                universe_mode=universe_mode,
                 initial_population=initial_population,
+                curated_symbols=curated_symbols,
+                max_symbols=max_symbols,
             )
             for seed in seeds
         ]
@@ -230,6 +255,7 @@ def _run_mode_summary(
                     "turnover_median": round(_median([r["turnover"] for r in runs]), 6),
                     "fee_drag_median": round(_median([r["fee_drag"] for r in runs]), 8),
                     "slippage_drag_median": round(_median([r["slippage_drag"] for r in runs]), 8),
+                    "go_score_median": round(_median([r["go_score_median"] for r in runs]), 6),
                 },
             }
         )
@@ -242,8 +268,19 @@ def _run_mode_summary(
         reverse=True,
     )
     best = rows[0]
+    best_runs = best["runs"]
+    drift_dist: dict[str, int] = {}
+    for run in best_runs:
+        per_run = run.get("drift_state_distribution", {})
+        if not isinstance(per_run, dict):
+            continue
+        for state, value in per_run.items():
+            drift_dist[state] = drift_dist.get(state, 0) + int(value)
     return {
         "mode": mode,
+        "universe_mode": universe_mode,
+        "curated_symbols": list(curated_symbols or ()),
+        "max_symbols": max_symbols,
         "results": rows,
         "recommended_defaults": best["params"],
         "safe_ranges": {
@@ -265,12 +302,33 @@ def _run_mode_summary(
             ],
         },
         "summary": best["summary"],
+        "distributions": {
+            "go_score": [round(float(run.get("go_score_median", 0.0)), 6) for run in best_runs],
+            "turnover": [round(float(run.get("turnover", 0.0)), 6) for run in best_runs],
+            "incident_rates": {
+                "data_stale_per_run": round(
+                    sum(float(run.get("incident_counts", {}).get("data_stale", 0.0)) for run in best_runs) / max(1, len(best_runs)),
+                    6,
+                ),
+                "data_degraded_per_run": round(
+                    sum(float(run.get("incident_counts", {}).get("data_degraded", 0.0)) for run in best_runs) / max(1, len(best_runs)),
+                    6,
+                ),
+                "engine_frozen_per_run": round(
+                    sum(float(run.get("incident_counts", {}).get("feed_frozen", 0.0)) for run in best_runs) / max(1, len(best_runs)),
+                    6,
+                ),
+            },
+            "drift_state_distribution": drift_dist,
+        },
     }
 
 
 def run_exec_calibration_multi(
     out_summary_path: Path,
     out_defaults_path: Path,
+    out_recommended_drift_path: Path | None = None,
+    out_safe_universes_path: Path | None = None,
     *,
     seeds: list[int],
     steps: int = 180,
@@ -281,13 +339,49 @@ def run_exec_calibration_multi(
         ExecCalibPoint(2.0, 10.0, 0.12, 0.0025, 2, 0.0003),
         ExecCalibPoint(3.0, 12.0, 0.18, 0.0035, 3, 0.00045),
     ]
-    modes = ["btc_only", "btc_eth"]
-    mode_rows = [_run_mode_summary(mode=mode, seeds=seeds, steps=steps, points=sweep_points) for mode in modes]
+    mode_specs = [
+        {"id": "btc_only", "universe_mode": "btc_only", "curated_symbols": None, "max_symbols": 1, "initial_population": 120},
+        {"id": "btc_eth", "universe_mode": "btc_eth", "curated_symbols": None, "max_symbols": 2, "initial_population": 220},
+        {
+            "id": "curated_list_small",
+            "universe_mode": "curated_list",
+            "curated_symbols": ("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+            "max_symbols": 3,
+            "initial_population": 260,
+        },
+        {
+            "id": "curated_list_medium",
+            "universe_mode": "curated_list",
+            "curated_symbols": ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"),
+            "max_symbols": 5,
+            "initial_population": 300,
+        },
+    ]
+    mode_rows = [
+        _run_mode_summary(
+            mode=spec["id"],
+            seeds=seeds,
+            steps=steps,
+            points=sweep_points,
+            universe_mode=spec["universe_mode"],
+            curated_symbols=spec["curated_symbols"],
+            max_symbols=spec["max_symbols"],
+            initial_population=spec["initial_population"],
+        )
+        for spec in mode_specs
+    ]
     safe_universes = [
         row["mode"]
         for row in mode_rows
-        if float(row["summary"]["stability_median"]) > -1.0 and float(row["summary"]["max_dd_median"]) <= 0.35
+        if float(row["summary"]["stability_median"]) > -1.0
+        and float(row["summary"]["max_dd_median"]) <= 0.35
+        and float(row["summary"]["turnover_median"]) <= 20.0
     ]
+    recommended_drift_thresholds = {
+        "green_threshold": 0.35,
+        "red_threshold": 0.70,
+        "method": "deterministic_v2.1_default",
+    }
     payload = {
         "schema_version": "1.0.0",
         "type": "execution_realism_calibration_multi",
@@ -295,10 +389,7 @@ def run_exec_calibration_multi(
         "steps": int(steps),
         "modes": mode_rows,
         "safe_universes": safe_universes,
-        "recommended_drift_thresholds": {
-            "green_threshold": 0.35,
-            "red_threshold": 0.70,
-        },
+        "recommended_drift_thresholds": recommended_drift_thresholds,
     }
     summary_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     payload["summary_hash"] = summary_hash
@@ -307,14 +398,32 @@ def run_exec_calibration_multi(
         "schema_version": "1.0.0",
         "type": "execution_realism_defaults_multi",
         "safe_universes": safe_universes,
-        "recommended_drift_thresholds": payload["recommended_drift_thresholds"],
+        "recommended_drift_thresholds": recommended_drift_thresholds,
         "recommended_defaults_by_mode": {row["mode"]: row["recommended_defaults"] for row in mode_rows},
+        "summary_hash": summary_hash,
+    }
+    drift_payload = {
+        "schema_version": "1.0.0",
+        "type": "recommended_drift_thresholds",
+        "recommended_drift_thresholds": recommended_drift_thresholds,
+        "summary_hash": summary_hash,
+    }
+    safe_payload = {
+        "schema_version": "1.0.0",
+        "type": "safe_universes",
+        "safe_universes": safe_universes,
         "summary_hash": summary_hash,
     }
     out_summary_path.parent.mkdir(parents=True, exist_ok=True)
     out_summary_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     out_defaults_path.parent.mkdir(parents=True, exist_ok=True)
     out_defaults_path.write_text(json.dumps(defaults_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if out_recommended_drift_path is not None:
+        out_recommended_drift_path.parent.mkdir(parents=True, exist_ok=True)
+        out_recommended_drift_path.write_text(json.dumps(drift_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if out_safe_universes_path is not None:
+        out_safe_universes_path.parent.mkdir(parents=True, exist_ok=True)
+        out_safe_universes_path.write_text(json.dumps(safe_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return payload
 
 
@@ -331,6 +440,8 @@ def main() -> int:
     run_exec_calibration_multi(
         out_summary_path=out_dir / "calibration_summary_multi.json",
         out_defaults_path=out_dir / "recommended_defaults_multi.json",
+        out_recommended_drift_path=out_dir / "recommended_drift_thresholds.json",
+        out_safe_universes_path=out_dir / "safe_universes.json",
         seeds=seeds,
         steps=args.steps,
     )

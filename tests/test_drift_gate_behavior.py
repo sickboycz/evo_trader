@@ -4,6 +4,7 @@ from engine_py.core.simcore import Engine
 def test_red_drift_gate_clamps_venture_and_tightens_risk_bounded() -> None:
     engine = Engine(seed=305, market_data_gate_enabled=False)
     engine.state.drift_state = "RED"
+    engine.state.drift_symbol_states = {"BTCUSDT": "RED", "ETHUSDT": "YELLOW"}
     start_risk = engine._policy_current.risk_aversion
 
     engine._apply_drift_gate_overrides()

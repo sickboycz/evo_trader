@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 from sidecars.binance.app import (
     BinanceWSStream,
+    MultiSymbolStream,
+    RuntimeBar,
     SyntheticBarStream,
     build_ws_uri,
     load_bars_from_csv,
@@ -92,6 +94,38 @@ def test_ws_stream_ingest_payload() -> None:
     assert "bars_received_5m" in status_two
 
 
+def test_multisymbol_status_uses_worst_feed_quality() -> None:
+    class _DummyStream:
+        def __init__(self, symbol: str, state: str) -> None:
+            self.symbol = symbol
+            self._state = state
+
+        def status(self) -> dict:
+            return {
+                "symbol": self.symbol,
+                "feed_quality_state": self._state,
+                "ws_state": self._state,
+                "staleness_s": 1.0 if self._state == "HEALTHY" else 60.0,
+                "gaps_detected_5m": 0 if self._state == "HEALTHY" else 4,
+                "last_kline_close_ts": "2026-01-01T00:00:00Z",
+                "reconnects_total": 0,
+                "parse_errors_total": 0,
+                "gaps_detected_total": 0,
+            }
+
+        def next_bar(self):
+            return RuntimeBar(symbol=self.symbol, interval="1m", ts="2026-01-01T00:00:00Z", open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0, is_gap=False)
+
+    stream = MultiSymbolStream(
+        symbols=["BTCUSDT", "ETHUSDT"],
+        mode="synthetic",
+        make_stream_for_symbol=lambda symbol: _DummyStream(symbol, "HEALTHY" if symbol == "BTCUSDT" else "STALE"),
+    )
+    status = stream.status()
+    assert status["feed_quality_state"] == "STALE"
+    assert set(status["symbol_status"].keys()) == {"BTCUSDT", "ETHUSDT"}
+
+
 def test_parse_ws_closed_flag_string_false_is_not_treated_as_closed() -> None:
     payload = {
         "k": {
@@ -130,6 +164,9 @@ def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:
         universe_mode="btc_only",
         curated_symbols=(),
         max_symbols=2,
+        base_allowlist=("BTC", "ETH"),
+        quote_allowlist=("USDT", "USDC"),
+        curated_policy="strict",
     )
     args = SimpleNamespace(
         mode="ws",

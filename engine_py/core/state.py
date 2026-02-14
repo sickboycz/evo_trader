@@ -132,7 +132,15 @@ class EngineState:
     drift_score: float = 0.0
     drift_state: str = "GREEN"
     drift_reason: str = ""
+    drift_symbol_states: dict[str, str] = field(default_factory=dict)
+    drift_top_contributors: list[str] = field(default_factory=list)
     core_allocation_split: dict[str, float] = field(default_factory=dict)
+    symbol_feed_quality: dict[str, str] = field(default_factory=dict)
+    disabled_symbols: list[str] = field(default_factory=list)
+    active_symbol_scores: dict[str, float] = field(default_factory=dict)
+    era_index: int = 0
+    era_name: str = "EXPLORATION"
+    policy_preset_name: str = "BALANCED"
     council_last_summary: str = ""
     council_last_day: str | None = None
     orders_today: int = 0

@@ -36,8 +36,16 @@ make bootstrap
 
 ### Credentials / Runtime Config
 1. Edit `config/runtime.env` with your secrets and endpoints.
-2. Keep trading symbol policy on `BTC` vs stablecoins (`TRADING_SYMBOL=BTCUSDT` or `BTCUSDC`, etc.).
-3. Validate config formatting/presence:
+2. Keep runtime policy locked:
+   - `VENUE_MODE=market_data_only`
+   - `EXECUTION_MODE=local_paper`
+   - `LIVE_TRADING_ENABLED=0`
+   - `BINANCE_MARKETDATA_ONLY=1`
+3. For multi-symbol phase, configure:
+   - `UNIVERSE_MODE=btc_only|btc_eth|curated_list`
+   - `CURATED_SYMBOLS` and `MAX_SYMBOLS`
+   - `BASE_ALLOWLIST`, `QUOTE_ALLOWLIST`, `CURATED_POLICY=strict|permissive`
+4. Validate config formatting/presence:
 ```bash
 make check_config
 ```
@@ -70,6 +78,7 @@ make verify_all
 - Artifact validator: `python -m engine_py.export.validate outputs/smoke_replay`
 - Calibration runner: `python -m engine_py.calibration.run_sweep --out outputs/calibration/calibration_summary.json`
 - Execution realism calibration: `python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_calibration_summary.json`
+- v2.1 calibration batch (curated universes): `python scripts/calibration_batch_v21.py --out-dir outputs/calibration`
 - Control plane: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay`
 - Control plane with explicit ops state file: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay --ops-state outputs/ops/state.json`
   - Endpoints: `GET /status /forecast /checklist /minutes /health`, `POST /pause /resume /switch-mode?mode=... /ask`
@@ -77,7 +86,7 @@ make verify_all
 - Discord sidecar: `python -m sidecars.discord.app --control-plane http://127.0.0.1:8090 --mode forward --audit-out outputs/discord/audit.ndjson`
 - Discord integration smoke: `python scripts/discord_smoke.py`
 - IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
-- Binance sidecar runtime stream: `python -m sidecars.binance.app --serve --port 8011 --seed 7`
+- Binance sidecar runtime stream: `python -m sidecars.binance.app --serve --port 8011 --seed 7 --symbols BTCUSDT,ETHUSDT,SOLUSDT`
 - Binance live WS mode: `python -m sidecars.binance.app --mode ws --serve --symbol BTCUSDT --interval 1m --port 8011`
 - Binance self-check (market-data only, no API keys): `python -m sidecars.binance.app --mode ws --self-check --symbol BTCUSDT --interval 1m`
 - Runtime chaos loop: `python scripts/runtime_chaos_tests.py --cycles 12`

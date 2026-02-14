@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
 FORBIDDEN = ["JsonUtility.ToJson", "raw json", "{\"", "[{"]
+JSON_LIKE_STRING = re.compile(r'"[^"\n]*\{[^"\n]*:[^"\n]*\}[^"\n]*"')
 
 
 def main() -> int:
@@ -14,10 +16,13 @@ def main() -> int:
         return 1
 
     for path in sorted(root.glob("*.cs")):
-        text = path.read_text(encoding="utf-8").lower()
+        text_raw = path.read_text(encoding="utf-8")
+        text = text_raw.lower()
         for needle in FORBIDDEN:
             if needle.lower() in text:
                 failures.append(f"{path}: contains forbidden pattern '{needle}'")
+        if JSON_LIKE_STRING.search(text_raw):
+            failures.append(f"{path}: contains json-like string payload")
 
     if failures:
         for failure in failures:

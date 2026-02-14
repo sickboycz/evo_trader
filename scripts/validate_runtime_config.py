@@ -5,9 +5,13 @@ import os
 from pathlib import Path
 
 from engine_py.policy.symbols import (
+    CURATED_POLICY_STRICT,
+    DEFAULT_CURATED_BASE_ALLOWLIST,
+    parse_allowlist,
     parse_stable_quotes,
     parse_symbol_list,
     validate_btc_stable_symbol,
+    validate_symbol_for_curated_policy,
     validate_stable_symbol_with_allowlist,
 )
 
@@ -78,6 +82,9 @@ def _validate_policy() -> list[str]:
     universe_mode = os.environ.get("UNIVERSE_MODE", "btc_only").strip().lower()
     curated_raw = os.environ.get("CURATED_SYMBOLS", "")
     max_symbols = int(os.environ.get("MAX_SYMBOLS", "2"))
+    quote_allowlist_raw = os.environ.get("QUOTE_ALLOWLIST", stable_quotes_raw)
+    base_allowlist_raw = os.environ.get("BASE_ALLOWLIST", "")
+    curated_policy = os.environ.get("CURATED_POLICY", CURATED_POLICY_STRICT).strip().lower()
 
     if venue_mode not in {"market_data_only", "broker_trade"}:
         errors.append("VENUE_MODE must be market_data_only|broker_trade")
@@ -91,18 +98,28 @@ def _validate_policy() -> list[str]:
             errors.append("BINANCE_MARKETDATA_ONLY must be 1 when VENUE_MODE=market_data_only")
         try:
             stable_quotes = parse_stable_quotes(stable_quotes_raw)
+            quote_allowlist = parse_stable_quotes(quote_allowlist_raw)
+            base_allowlist = parse_allowlist(base_allowlist_raw, fallback=DEFAULT_CURATED_BASE_ALLOWLIST)
             if universe_mode == "btc_only":
-                validate_btc_stable_symbol(trading_symbol, stable_quotes)
+                validate_btc_stable_symbol(trading_symbol, quote_allowlist)
             elif universe_mode in {"btc_eth", "curated_list"}:
-                validate_stable_symbol_with_allowlist(
+                validate_symbol_for_curated_policy(
                     trading_symbol,
-                    stable_quotes=stable_quotes,
-                    base_allowlist=("BTC", "ETH"),
+                    stable_quotes=quote_allowlist,
+                    base_allowlist=base_allowlist,
+                    curated_policy=curated_policy,
                 )
+                if universe_mode == "btc_eth":
+                    validate_stable_symbol_with_allowlist(
+                        trading_symbol,
+                        stable_quotes=quote_allowlist,
+                        base_allowlist=("BTC", "ETH"),
+                    )
                 curated_symbols = parse_symbol_list(
                     curated_raw,
-                    stable_quotes=stable_quotes,
-                    base_allowlist=("BTC", "ETH"),
+                    stable_quotes=quote_allowlist,
+                    base_allowlist=base_allowlist,
+                    curated_policy=curated_policy,
                 )
                 if universe_mode == "curated_list" and not curated_symbols:
                     errors.append("CURATED_SYMBOLS must be set when UNIVERSE_MODE=curated_list")
@@ -110,6 +127,8 @@ def _validate_policy() -> list[str]:
                 errors.append("UNIVERSE_MODE must be btc_only|btc_eth|curated_list")
         except ValueError as exc:
             errors.append(str(exc))
+        if curated_policy not in {"strict", "permissive"}:
+            errors.append("CURATED_POLICY must be strict|permissive")
         if max_symbols < 1:
             errors.append("MAX_SYMBOLS must be >= 1")
 

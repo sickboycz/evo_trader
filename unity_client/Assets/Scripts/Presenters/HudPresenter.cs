@@ -235,6 +235,118 @@ namespace EvoCivTrader.Presenters
                 + maintenanceMultiplier.ToString("N2", CultureInfo.InvariantCulture);
         }
 
+        public static string FormatDriftPanel(
+            string driftState,
+            float driftScore,
+            string[] topContributors,
+            string whatChanged)
+        {
+            string contributors = (topContributors == null || topContributors.Length == 0) ? "n/a" : string.Join(", ", topContributors);
+            string change = string.IsNullOrWhiteSpace(whatChanged) ? "No major deltas." : whatChanged;
+            return "Drift panel | State "
+                + driftState
+                + " | Score "
+                + driftScore.ToString("N3", CultureInfo.InvariantCulture)
+                + " | Drivers "
+                + contributors
+                + " | "
+                + change;
+        }
+
+        public static string FormatSettlementAdminPanel(
+            int villages,
+            int towns,
+            int cities,
+            float adminCapacity,
+            float adminLoad,
+            float maintenanceMultiplier,
+            string governmentType,
+            string policyPreset)
+        {
+            string gov = string.IsNullOrWhiteSpace(governmentType) ? "State" : governmentType;
+            string preset = string.IsNullOrWhiteSpace(policyPreset) ? "BALANCED" : policyPreset;
+            return "Settlements V/T/C "
+                + villages.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + towns.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + cities.ToString(CultureInfo.InvariantCulture)
+                + " | Admin cap "
+                + adminCapacity.ToString("N1", CultureInfo.InvariantCulture)
+                + " | Load "
+                + adminLoad.ToString("N2", CultureInfo.InvariantCulture)
+                + " | Maint x"
+                + maintenanceMultiplier.ToString("N2", CultureInfo.InvariantCulture)
+                + " | Gov "
+                + gov
+                + " | Preset "
+                + preset;
+        }
+
+        public static string FormatFarmPanelRow(
+            string farmName,
+            float nav,
+            float exposureBtc,
+            float exposureEth,
+            int budgetRemaining,
+            int minHoldMinutes,
+            string gateReason,
+            bool ventureQuarantined)
+        {
+            string gate = string.IsNullOrWhiteSpace(gateReason) ? "OK" : gateReason;
+            string quarantine = ventureQuarantined ? " | QUARANTINED" : string.Empty;
+            return farmName
+                + " | NAV "
+                + nav.ToString("N2", CultureInfo.InvariantCulture)
+                + " | BTC "
+                + exposureBtc.ToString("P1", CultureInfo.InvariantCulture)
+                + " | ETH "
+                + exposureEth.ToString("P1", CultureInfo.InvariantCulture)
+                + " | Budget "
+                + budgetRemaining.ToString(CultureInfo.InvariantCulture)
+                + " | MinHold "
+                + minHoldMinutes.ToString(CultureInfo.InvariantCulture)
+                + "m | Gate "
+                + gate
+                + quarantine;
+        }
+
+        public static string FormatPolicyPanel(
+            string presetName,
+            int riskAversion,
+            float ventureCap,
+            string[] reasons)
+        {
+            string preset = string.IsNullOrWhiteSpace(presetName) ? "BALANCED" : presetName;
+            string reasonText = (reasons == null || reasons.Length == 0) ? "No changes." : string.Join("; ", reasons);
+            return "Policy preset "
+                + preset
+                + " | rho="
+                + riskAversion.ToString(CultureInfo.InvariantCulture)
+                + " | Venture cap "
+                + ventureCap.ToString("P0", CultureInfo.InvariantCulture)
+                + " | "
+                + reasonText;
+        }
+
+        public static string FormatCalibrationPanel(
+            string runLabel,
+            string[] safeUniverses,
+            float greenThreshold,
+            float redThreshold)
+        {
+            string label = string.IsNullOrWhiteSpace(runLabel) ? "latest" : runLabel;
+            string universes = (safeUniverses == null || safeUniverses.Length == 0) ? "n/a" : string.Join(", ", safeUniverses);
+            return "Calibration "
+                + label
+                + " | Safe universes "
+                + universes
+                + " | Drift green/red "
+                + greenThreshold.ToString("N2", CultureInfo.InvariantCulture)
+                + "/"
+                + redThreshold.ToString("N2", CultureInfo.InvariantCulture);
+        }
+
         public static string FormatPolicyTaxRate(float taxRate)
         {
             return "Tax rate: " + taxRate.ToString("P1", CultureInfo.InvariantCulture);

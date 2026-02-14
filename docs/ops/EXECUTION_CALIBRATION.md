@@ -33,16 +33,28 @@ Or:
 ```bash
 python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_calibration_summary.json --seeds 7,11,13 --steps 180
 ```
+Batch (v2.1 curated universes):
+```bash
+make calibrate_batch
+```
+Or:
+```bash
+python scripts/calibration_batch_v21.py --out-dir outputs/calibration --seeds 7,11,13,17,19,23,29,31,37,41 --steps 180
+```
 
 ## Outputs
 - `outputs/calibration/exec_calibration_summary.json`
 - `outputs/calibration/calibration_summary_multi.json`
 - `outputs/calibration/recommended_defaults_multi.json`
+- `outputs/calibration/recommended_drift_thresholds.json`
+- `outputs/calibration/safe_universes.json`
 - Contains per-point/per-seed metrics and `recommended_defaults` + `safe_ranges`.
 - Multi-symbol calibration summary includes:
-  - `modes`: `btc_only`, `btc_eth`
+  - `modes`: `btc_only`, `btc_eth`, `curated_list_small`, `curated_list_medium`
   - `safe_universes`
   - `recommended_drift_thresholds` (`green_threshold`, `red_threshold`)
+  - go-score/turnover distributions
+  - feed incident rates and drift-state distributions
 - Runtime truth-layer artifacts per run:
   - `metrics_step.csv` (NAV/Food curves + live score context)
   - `metrics_day.csv` (daily risk/turnover/drag + Go Score)

@@ -13,9 +13,17 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
-from engine_py.feed_quality import FeedQualityConfig, classify_feed_quality
-from engine_py.policy.symbols import parse_symbol_list, validate_btc_stable_symbol, validate_stable_symbol_with_allowlist
+from engine_py.feed_quality import (
+    FEED_QUALITY_DEGRADED,
+    FEED_QUALITY_HEALTHY,
+    FEED_QUALITY_STALE,
+    FeedQualityConfig,
+    classify_feed_quality,
+    worse_feed_quality,
+)
+from engine_py.policy.symbols import parse_symbol_list, validate_btc_stable_symbol, validate_symbol_for_curated_policy
 from sidecars.binance.client import BinanceRestClient
 from sidecars.binance.config import BinanceConfig, from_env
 from sidecars.redact import redact_mapping
@@ -95,6 +103,94 @@ class ReplayBarStream:
         bar = self.bars[self.idx]
         self.idx += 1
         return bar
+
+
+class MultiSymbolStream:
+    def __init__(self, symbols: list[str], make_stream_for_symbol, mode: str) -> None:
+        if not symbols:
+            raise ValueError("symbols required")
+        self.symbols = list(dict.fromkeys(symbols))
+        self.mode = mode
+        self._streams = {symbol: make_stream_for_symbol(symbol) for symbol in self.symbols}
+        self._rr_index = 0
+        self._instance_id = _new_instance_id()
+        self._started_at_ts = _utc_now_iso()
+        self._status_seq = 0
+        self._last_status_emit_ts: float | None = None
+
+    def start_background(self) -> None:
+        for stream in self._streams.values():
+            if hasattr(stream, "start_background"):
+                stream.start_background()
+
+    def next_bar(self, symbol: str | None = None) -> RuntimeBar:
+        if symbol is not None and symbol in self._streams:
+            return self._streams[symbol].next_bar()
+        selected = self.symbols[self._rr_index % len(self.symbols)]
+        self._rr_index += 1
+        return self._streams[selected].next_bar()
+
+    def status(self) -> dict[str, Any]:
+        self._status_seq += 1
+        self._last_status_emit_ts = time.time()
+        per_symbol: dict[str, Any] = {}
+        worst = FEED_QUALITY_HEALTHY
+        staleness_values: list[float] = []
+        gaps_values: list[int] = []
+        reconnect_values: list[int] = []
+        parse_error_values: list[int] = []
+        last_close_candidates: list[str] = []
+        for symbol in self.symbols:
+            stream = self._streams[symbol]
+            if hasattr(stream, "status"):
+                payload = dict(stream.status())
+            else:
+                now_ts = time.time()
+                payload = {
+                    "ws_state": FEED_QUALITY_HEALTHY,
+                    "feed_quality_state": FEED_QUALITY_HEALTHY,
+                    "staleness_s": 0.0,
+                    "last_message_ts": now_ts,
+                    "last_kline_close_ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "bars_received_total": None,
+                    "bars_received_5m": 1,
+                    "gaps_detected_5m": 0,
+                    "parse_errors_total": 0,
+                    "reconnects_total": 0,
+                    "gaps_detected_total": 0,
+                    "latest_ts": None,
+                }
+            feed = str(payload.get("feed_quality_state", payload.get("ws_state", FEED_QUALITY_STALE))).upper()
+            per_symbol[symbol] = payload
+            worst = worse_feed_quality(worst, feed)
+            staleness = payload.get("staleness_s")
+            if isinstance(staleness, (int, float)):
+                staleness_values.append(float(staleness))
+            gaps_values.append(int(payload.get("gaps_detected_5m", 0) or 0))
+            reconnect_values.append(int(payload.get("reconnects_total", 0) or 0))
+            parse_error_values.append(int(payload.get("parse_errors_total", 0) or 0))
+            last_close = payload.get("last_kline_close_ts")
+            if isinstance(last_close, str) and last_close:
+                last_close_candidates.append(last_close)
+
+        return {
+            "instance_id": self._instance_id,
+            "started_at_ts": self._started_at_ts,
+            "status_seq": self._status_seq,
+            "last_status_emit_ts": self._last_status_emit_ts,
+            "started": True,
+            "mode": self.mode,
+            "symbols_available": list(self.symbols),
+            "symbol_status": per_symbol,
+            "ws_state": worst,
+            "feed_quality_state": worst,
+            "staleness_s": max(staleness_values) if staleness_values else None,
+            "gaps_detected_5m": max(gaps_values) if gaps_values else 0,
+            "gaps_detected_total": sum(int(per_symbol[s].get("gaps_detected_total", 0) or 0) for s in self.symbols),
+            "reconnects_total": sum(reconnect_values),
+            "parse_errors_total": sum(parse_error_values),
+            "last_kline_close_ts": max(last_close_candidates) if last_close_candidates else None,
+        }
 
 
 @dataclass
@@ -406,74 +502,59 @@ async def fetch_ws_bars_once(ws_uri: str, symbol: str, interval: str, limit: int
 
 
 def make_stream(args, config: BinanceConfig):
+    symbols = list(getattr(args, "symbols_list", []) or [args.symbol])
+
     if args.mode == "replay":
         if not args.from_csv:
             raise ValueError("--from-csv is required when --mode replay")
-        bars = load_bars_from_csv(Path(args.from_csv), symbol=args.symbol, interval=args.interval)
-        return ReplayBarStream(bars)
+        return MultiSymbolStream(
+            symbols=symbols,
+            mode="replay",
+            make_stream_for_symbol=lambda symbol: ReplayBarStream(
+                load_bars_from_csv(Path(args.from_csv), symbol=symbol, interval=args.interval)
+            ),
+        )
 
     if args.mode == "ws":
         ws_base_url = args.ws_base_url or config.ws_base_url
-        return BinanceWSStream(
-            symbol=args.symbol,
-            interval=args.interval,
-            ws_base_url=ws_base_url,
-            reconnect_delay_sec=args.ws_reconnect_sec,
-            stale_s=config.ws_stale_s if args.ws_stale_s is None else args.ws_stale_s,
-            gap_tolerance_s=config.ws_gap_tolerance_s if args.ws_gap_tolerance_s is None else args.ws_gap_tolerance_s,
+        return MultiSymbolStream(
+            symbols=symbols,
+            mode="ws",
+            make_stream_for_symbol=lambda symbol: BinanceWSStream(
+                symbol=symbol,
+                interval=args.interval,
+                ws_base_url=ws_base_url,
+                reconnect_delay_sec=args.ws_reconnect_sec,
+                stale_s=config.ws_stale_s if args.ws_stale_s is None else args.ws_stale_s,
+                gap_tolerance_s=config.ws_gap_tolerance_s if args.ws_gap_tolerance_s is None else args.ws_gap_tolerance_s,
+            ),
         )
 
-    return SyntheticBarStream(
-        symbol=args.symbol,
-        interval=args.interval,
-        seed=args.seed,
-        start_ts=parse_start_ts(args.start_ts),
-        start_price=args.start_price,
+    return MultiSymbolStream(
+        symbols=symbols,
+        mode="synthetic",
+        make_stream_for_symbol=lambda symbol: SyntheticBarStream(
+            symbol=symbol,
+            interval=args.interval,
+            seed=args.seed + sum(ord(ch) for ch in symbol) % 1000,
+            start_ts=parse_start_ts(args.start_ts),
+            start_price=args.start_price * (1.0 if symbol.startswith("BTC") else 0.0625),
+        ),
     )
 
 
 def serve_stream(host: str, port: int, stream, config: BinanceConfig, symbols_available: list[str]) -> None:
-    if isinstance(stream, BinanceWSStream):
+    if hasattr(stream, "start_background"):
         stream.start_background()
 
-    static_instance_id = _new_instance_id()
-    static_started_at_ts = _utc_now_iso()
-    static_status_seq = {"value": 0}
-
     def status_payload() -> dict[str, Any]:
-        if isinstance(stream, BinanceWSStream):
-            payload = stream.status()
-            payload["mode"] = "ws"
-            payload["policy"] = config.policy
-            payload["symbol"] = stream.symbol
-            payload["symbols_available"] = list(symbols_available)
-            return payload
-        static_status_seq["value"] += 1
-        now_ts = time.time()
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        return {
-            "instance_id": static_instance_id,
-            "started_at_ts": static_started_at_ts,
-            "status_seq": static_status_seq["value"],
-            "last_status_emit_ts": now_ts,
-            "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
-            "policy": config.policy,
-            "symbol": getattr(stream, "symbol", config.trading_symbol),
-            "symbols_available": list(symbols_available),
-            "started": True,
-            "feed_quality_state": "HEALTHY",
-            "ws_state": "HEALTHY",
-            "staleness_s": 0.0,
-            "last_message_ts": now_ts,
-            "last_kline_close_ts": now_iso,
-            "bars_received_total": None,
-            "bars_received_5m": 1,
-            "gaps_detected_5m": 0,
-            "parse_errors_total": 0,
-            "reconnects_total": 0,
-            "gaps_detected_total": 0,
-            "latest_ts": None,
-        }
+        payload = stream.status() if hasattr(stream, "status") else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload["policy"] = config.policy
+        payload["symbols_available"] = list(symbols_available)
+        payload["symbol"] = symbols_available[0]
+        return payload
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A003
@@ -488,16 +569,21 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig, symbols_av
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/health":
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
                 mode_name = getattr(stream, "__class__").__name__
                 self._send_json(200, {"status": "ok", "service": "binance", "mode": mode_name, "policy": config.policy})
                 return
-            if self.path == "/status":
+            if parsed.path == "/status":
                 self._send_json(200, status_payload())
                 return
-            if self.path == "/next_bar":
+            if parsed.path == "/next_bar":
                 try:
-                    bar = stream.next_bar().to_dict()
+                    query = parse_qs(parsed.query or "")
+                    requested_symbol = query.get("symbol", [None])[0]
+                    if isinstance(requested_symbol, str):
+                        requested_symbol = requested_symbol.strip().upper() or None
+                    bar = stream.next_bar(requested_symbol).to_dict()
                     self._send_json(200, bar)
                 except Exception as exc:
                     self._send_json(503, {"error": "bar_unavailable", "detail": str(exc)})
@@ -512,12 +598,13 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig, symbols_av
 def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     client = BinanceRestClient(config)
     if config.universe_mode == "btc_only":
-        base, quote = validate_btc_stable_symbol(args.symbol, config.stable_quotes)
+        base, quote = validate_btc_stable_symbol(args.symbol, config.quote_allowlist)
     else:
-        base, quote = validate_stable_symbol_with_allowlist(
+        base, quote = validate_symbol_for_curated_policy(
             args.symbol,
-            stable_quotes=config.stable_quotes,
-            base_allowlist=("BTC", "ETH"),
+            stable_quotes=config.quote_allowlist,
+            base_allowlist=config.base_allowlist,
+            curated_policy=config.curated_policy,
         )
     probe = BinanceWSStream(
         symbol=args.symbol,
@@ -552,7 +639,9 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
                 "live_trading_enabled": config.live_trading_enabled,
                 "binance_marketdata_only": config.binance_marketdata_only,
                 "trading_symbol": config.trading_symbol,
-                "stablecoin_quotes": ",".join(config.stable_quotes),
+                "stablecoin_quotes": ",".join(config.quote_allowlist),
+                "base_allowlist": ",".join(config.base_allowlist),
+                "curated_policy": config.curated_policy,
                 "api_base_url": config.api_base_url,
                 "ws_base_url": args.ws_base_url or config.ws_base_url,
             }
@@ -651,22 +740,40 @@ def main() -> int:
     config = from_env(args.env_file)
     explicit_symbols = parse_symbol_list(
         args.symbols,
-        stable_quotes=config.stable_quotes,
-        base_allowlist=("BTC", "ETH"),
+        stable_quotes=config.quote_allowlist,
+        base_allowlist=config.base_allowlist,
+        curated_policy=config.curated_policy,
     )
     if config.universe_mode == "btc_only":
         selected_symbol = args.symbol.strip().upper() or config.trading_symbol
-        validate_btc_stable_symbol(selected_symbol, config.stable_quotes)
+        validate_btc_stable_symbol(selected_symbol, config.quote_allowlist)
         symbols_available = [selected_symbol]
     else:
         selected_symbol = args.symbol.strip().upper() or config.trading_symbol
-        validate_stable_symbol_with_allowlist(
+        validate_symbol_for_curated_policy(
             selected_symbol,
-            stable_quotes=config.stable_quotes,
-            base_allowlist=("BTC", "ETH"),
+            stable_quotes=config.quote_allowlist,
+            base_allowlist=config.base_allowlist,
+            curated_policy=config.curated_policy,
         )
-        symbols_available = list(explicit_symbols) if explicit_symbols else [selected_symbol]
-    symbols_available = symbols_available[: max(1, int(config.max_symbols))]
+        if explicit_symbols:
+            symbols_available = list(explicit_symbols)
+        elif config.curated_symbols:
+            symbols_available = list(config.curated_symbols)
+        else:
+            symbols_available = [selected_symbol]
+        if selected_symbol not in symbols_available:
+            symbols_available.insert(0, selected_symbol)
+        quote = validate_symbol_for_curated_policy(
+            selected_symbol,
+            stable_quotes=config.quote_allowlist,
+            base_allowlist=config.base_allowlist,
+            curated_policy=config.curated_policy,
+        )[1]
+        core_order = [symbol for symbol in (f"BTC{quote}", f"ETH{quote}") if symbol in symbols_available]
+        tail = sorted([symbol for symbol in symbols_available if symbol not in core_order])
+        symbols_available = core_order + tail
+    args.symbols_list = list(dict.fromkeys(symbols_available))
     args.symbol = symbols_available[0]
 
     if args.self_check:
@@ -680,10 +787,11 @@ def main() -> int:
         serve_stream(args.host, args.port, stream, config, symbols_available)
         return 0
 
-    if isinstance(stream, BinanceWSStream):
+    if args.mode == "ws":
+        ws_uri = build_ws_uri(args.ws_base_url or config.ws_base_url, symbol=args.symbol, interval=args.interval)
         parsed = asyncio.run(
             fetch_ws_bars_once(
-                ws_uri=stream.ws_uri,
+                ws_uri=ws_uri,
                 symbol=args.symbol,
                 interval=args.interval,
                 limit=max(1, args.limit),
@@ -695,7 +803,7 @@ def main() -> int:
         return 0
 
     for _ in range(max(1, args.limit)):
-        print(json.dumps(stream.next_bar().to_dict(), sort_keys=True))
+        print(json.dumps(stream.next_bar(args.symbol).to_dict(), sort_keys=True))
     return 0
 
 

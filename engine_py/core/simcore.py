@@ -8,6 +8,7 @@ import random
 import time
 from csv import DictWriter
 from dataclasses import dataclass
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -51,10 +52,14 @@ from engine_py.policy.policy_engine import (
 )
 from engine_py.policy.preset_library import get_policy_preset
 from engine_py.policy.symbols import (
+    CURATED_POLICY_STRICT,
+    DEFAULT_CURATED_BASE_ALLOWLIST,
+    parse_allowlist,
     parse_stable_quotes,
     parse_symbol_list,
     split_symbol,
     validate_btc_stable_symbol,
+    validate_symbol_for_curated_policy,
     validate_stable_symbol_with_allowlist,
 )
 from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, volatility
@@ -127,6 +132,9 @@ class Engine:
         curated_symbols: tuple[str, ...] | None = None,
         max_symbols: int | None = None,
         eth_unlock_population: int | None = None,
+        base_allowlist: tuple[str, ...] | None = None,
+        quote_allowlist: tuple[str, ...] | None = None,
+        curated_policy: str | None = None,
         family_count: int | None = None,
         initial_population: int | None = None,
     ) -> None:
@@ -227,7 +235,8 @@ class Engine:
         self._policy_generation_index = 0
         self._policy_current = self._policy_config.default_policy()
         self._policy_reason_codes: list[str] = ["BOOTSTRAP"]
-        preset_id = os.environ.get("POLICY_PRESET_ID", "").strip().upper()
+        preset_id = os.environ.get("POLICY_PRESET_ID", "").strip().upper() or os.environ.get("DEFAULT_PRESET", "BALANCED").strip().upper()
+        self._default_preset_name = preset_id or "BALANCED"
         if preset_id:
             preset = get_policy_preset(preset_id, policy_config=self._policy_config)
             self._policy_current = coerce_policy_vector_to_bounds(preset.policy, config=self._policy_config)
@@ -243,24 +252,66 @@ class Engine:
         self._symbol_last_price: dict[str, float] = {}
         self._last_bars: dict[str, MarketBar] = {}
         self._symbol_data_missing_active: dict[str, bool] = {}
+        self._symbol_disabled_reasons: dict[str, str] = {}
+        self._symbol_stale_incident_active: dict[str, bool] = {}
+        self._symbol_bar_history: dict[str, list[MarketBar]] = {}
         self._drift_reference_returns: dict[str, list[float]] = {}
         self._drift_current_returns: dict[str, list[float]] = {}
+        self._drift_series: dict[str, list[float]] = {}
         self._latest_drift_report: dict[str, Any] = {}
         self._last_drift_state_emitted: str = "GREEN"
-        self._drift_reference_window = 90
+        self._reference_days_fallback = max(1, int(os.environ.get("DRIFT_REFERENCE_DAYS_FALLBACK", "7")))
+        default_ref_window = max(30, int((24 * 60 * self._reference_days_fallback) / max(1, self.config.sim_tick_minutes)))
+        self._drift_reference_window = int(os.environ.get("DRIFT_REFERENCE_WINDOW", str(default_ref_window)))
         self._drift_current_window = 90
-        self._drift_green_threshold = float(os.environ.get("DRIFT_GREEN_THRESHOLD", "0.35"))
-        self._drift_red_threshold = float(os.environ.get("DRIFT_RED_THRESHOLD", "0.70"))
+        default_green, default_red = self._load_drift_threshold_defaults()
+        self._drift_green_threshold = float(os.environ.get("DRIFT_GREEN_THRESHOLD", str(default_green)))
+        self._drift_red_threshold = float(os.environ.get("DRIFT_RED_THRESHOLD", str(default_red)))
+        self._drift_weights = {
+            "jsd": float(os.environ.get("DRIFT_W_JSD", "0.35")),
+            "psi": float(os.environ.get("DRIFT_W_PSI", "0.30")),
+            "corr": float(os.environ.get("DRIFT_W_CORR", "0.25")),
+            "vol_ratio": float(os.environ.get("DRIFT_W_VOLR", "0.10")),
+        }
         self._drift_dir: Path | None = None
+        self._era_required_days = max(1, int(os.environ.get("ERA_OPTIMIZE_DAYS", "2")))
+        self._symbol_seen_day_counts: dict[str, int] = {}
+        self._drift_non_red_consecutive_days = 0
         stable_quotes = parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", ""))
+        self._quote_allowlist = (
+            quote_allowlist
+            if quote_allowlist is not None
+            else parse_stable_quotes(os.environ.get("QUOTE_ALLOWLIST", ",".join(stable_quotes)))
+        )
+        self._base_allowlist = (
+            base_allowlist
+            if base_allowlist is not None
+            else (
+                parse_allowlist("", fallback=DEFAULT_CURATED_BASE_ALLOWLIST)
+                if curated_symbols is not None
+                else parse_allowlist(os.environ.get("BASE_ALLOWLIST", ""), fallback=DEFAULT_CURATED_BASE_ALLOWLIST)
+            )
+        )
+        self._curated_policy = (curated_policy or os.environ.get("CURATED_POLICY", CURATED_POLICY_STRICT)).strip().lower()
         trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
         self._universe_mode = (universe_mode or os.environ.get("UNIVERSE_MODE", "btc_only")).strip().lower()
         if self._universe_mode not in {"btc_only", "btc_eth", "curated_list"}:
             raise ValueError("UNIVERSE_MODE must be btc_only|btc_eth|curated_list")
         if self._universe_mode == "btc_only":
-            validate_btc_stable_symbol(trading_symbol, stable_quotes)
+            validate_btc_stable_symbol(trading_symbol, self._quote_allowlist)
         else:
-            validate_stable_symbol_with_allowlist(trading_symbol, stable_quotes=stable_quotes, base_allowlist=("BTC", "ETH"))
+            validate_symbol_for_curated_policy(
+                trading_symbol,
+                stable_quotes=self._quote_allowlist,
+                base_allowlist=self._base_allowlist,
+                curated_policy=self._curated_policy,
+            )
+            if self._universe_mode == "btc_eth":
+                validate_stable_symbol_with_allowlist(
+                    trading_symbol,
+                    stable_quotes=self._quote_allowlist,
+                    base_allowlist=("BTC", "ETH"),
+                )
         self._trading_symbol = trading_symbol
         self._stable_quotes = stable_quotes
         self._max_symbols = int(os.environ.get("MAX_SYMBOLS", "2")) if max_symbols is None else int(max_symbols)
@@ -269,19 +320,22 @@ class Engine:
         )
         curated_env = os.environ.get("CURATED_SYMBOLS", "")
         curated_raw = ",".join(curated_symbols) if curated_symbols else curated_env
-        curated = parse_symbol_list(
-            curated_raw,
-            stable_quotes=stable_quotes,
-            base_allowlist=("BTC", "ETH"),
-        )
-        quote = split_symbol(self._trading_symbol, stable_quotes=stable_quotes)[1]
+        curated: tuple[str, ...] = ()
+        if self._universe_mode == "curated_list":
+            curated = parse_symbol_list(
+                curated_raw,
+                stable_quotes=self._quote_allowlist,
+                base_allowlist=self._base_allowlist,
+                curated_policy=self._curated_policy,
+            )
+        quote = split_symbol(self._trading_symbol, stable_quotes=self._quote_allowlist)[1]
         if self._universe_mode == "btc_only":
             self._configured_symbols = (f"BTC{quote}",)
         elif self._universe_mode == "btc_eth":
             self._configured_symbols = (f"BTC{quote}", f"ETH{quote}")
         else:
             self._configured_symbols = curated if curated else (f"BTC{quote}", f"ETH{quote}")
-        self._configured_symbols = tuple(list(dict.fromkeys(self._configured_symbols))[: max(1, self._max_symbols)])
+        self._configured_symbols = tuple(list(dict.fromkeys(self._configured_symbols)))
 
         core_weight = float(os.environ.get("CORE_BTC_WEIGHT", "0.80"))
         adaptive_weight = float(os.environ.get("ADAPTIVE_WEIGHT", "0.15"))
@@ -346,8 +400,11 @@ class Engine:
             live_trading_enabled=os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"},
             binance_marketdata_only=os.environ.get("BINANCE_MARKETDATA_ONLY", "1").strip().lower() in {"1", "true", "yes", "on"},
             trading_symbol=self._trading_symbol,
-            stablecoin_quotes=list(self._stable_quotes),
+            stablecoin_quotes=list(self._quote_allowlist),
             universe_mode=self._universe_mode,
+            policy_preset_name=self._default_preset_name,
+            era_index=0,
+            era_name="EXPLORATION",
             population_total=(
                 int(os.environ.get("INITIAL_POPULATION", "120"))
                 if initial_population is None
@@ -399,6 +456,10 @@ class Engine:
         for symbol in self._configured_symbols:
             self._symbol_last_price.setdefault(symbol, 1_000.0)
             self._symbol_data_missing_active[symbol] = False
+            self._symbol_stale_incident_active[symbol] = False
+            self._symbol_bar_history[symbol] = []
+        self.state.symbol_feed_quality = {symbol: FEED_QUALITY_HEALTHY for symbol in self._configured_symbols}
+        self.state.disabled_symbols = []
         self._rebuild_settlement_ladder()
         self.state.last_sim_step_advanced_wall_ts = self._clock() if self._market_data_gate_enabled else 0.0
         if self._market_data_gate_enabled:
@@ -445,7 +506,11 @@ class Engine:
                     "universe_mode": self._universe_mode,
                     "configured_symbols": list(self._configured_symbols),
                     "active_symbols": list(self.state.active_symbols),
-                    "stablecoin_quotes": list(self._stable_quotes),
+                    "stablecoin_quotes": list(self._quote_allowlist),
+                    "base_allowlist": list(self._base_allowlist),
+                    "curated_policy": self._curated_policy,
+                    "max_symbols": self._max_symbols,
+                    "default_preset": self.state.policy_preset_name,
                     "farm_weights": dict(self._farm_weights),
                     "farm_daily_budgets": dict(self._farm_daily_budgets),
                     "farm_confirm_steps": self._farm_confirm_steps,
@@ -489,12 +554,33 @@ class Engine:
         return out
 
     @staticmethod
+    def _load_drift_threshold_defaults() -> tuple[float, float]:
+        path = Path(os.environ.get("DRIFT_THRESHOLDS_PATH", "outputs/calibration/recommended_defaults_multi.json"))
+        if not path.exists():
+            return (0.35, 0.70)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return (0.35, 0.70)
+        thresholds = payload.get("recommended_drift_thresholds")
+        if not isinstance(thresholds, dict):
+            return (0.35, 0.70)
+        try:
+            green = float(thresholds.get("green_threshold", 0.35))
+            red = float(thresholds.get("red_threshold", 0.70))
+        except (TypeError, ValueError):
+            return (0.35, 0.70)
+        if red <= green:
+            return (0.35, 0.70)
+        return (green, red)
+
+    @staticmethod
     def _load_policy_schema() -> dict[str, Any] | None:
         schema_path = Path("protocol/schemas/policy_decision.schema.json")
         if not schema_path.exists():
             return None
         try:
-            return json.loads(schema_path.read_text(encoding="utf-8"))
+            return json.loads(schema_path.read_text(encoding="utf-8"), parse_float=Decimal)
         except Exception:
             return None
 
@@ -531,6 +617,9 @@ class Engine:
                 "feed_quality_state",
                 "drift_state",
                 "active_symbols",
+                "disabled_symbols",
+                "era_name",
+                "policy_preset_name",
                 "villages_count",
                 "towns_count",
                 "cities_count",
@@ -559,6 +648,8 @@ class Engine:
                 "venture_quarantined_count",
                 "drift_state",
                 "drift_score",
+                "era_name",
+                "policy_preset_name",
             ],
         )
 
@@ -698,6 +789,59 @@ class Engine:
         self.state.jobs.risk_output = round(min(1.0, 0.05 * risk_slots), 6)
         self.state.jobs.ops_output = round(min(1.0, 0.05 * ops_slots), 6)
 
+    def _record_day_symbol_coverage(self, day: str) -> None:
+        day_ticks = [
+            evt
+            for evt in self.state.events
+            if evt.get("type") == "tick.close" and str(evt.get("ts", "")).startswith(day)
+        ]
+        seen_today: set[str] = set()
+        drift_red_today = False
+        for event in day_ticks:
+            payload = event.get("payload", {})
+            if not isinstance(payload, dict):
+                continue
+            symbols = payload.get("active_symbols", [])
+            if isinstance(symbols, list):
+                for symbol in symbols:
+                    if isinstance(symbol, str) and symbol:
+                        seen_today.add(symbol)
+            if str(payload.get("drift_state", "GREEN")).upper() == "RED":
+                drift_red_today = True
+        for symbol in seen_today:
+            self._symbol_seen_day_counts[symbol] = self._symbol_seen_day_counts.get(symbol, 0) + 1
+        if drift_red_today:
+            self._drift_non_red_consecutive_days = 0
+        else:
+            self._drift_non_red_consecutive_days += 1
+
+    def _maybe_shift_era(self) -> None:
+        allowed_slots = max(1, min(self._max_symbols, len(self._configured_symbols)))
+        target_era = 0 if self._max_symbols < len(self._configured_symbols) else 1
+        if self.state.era_index < 1 and target_era >= 1:
+            all_seen = all(
+                self._symbol_seen_day_counts.get(symbol, 0) >= self._era_required_days for symbol in self._configured_symbols
+            )
+            if all_seen and self._drift_non_red_consecutive_days >= self._era_required_days:
+                self.state.era_index = 1
+                self.state.era_name = "OPTIMIZATION"
+                self._append_event(
+                    {
+                        "type": "ERA_SHIFT",
+                        "ts": self._ts(),
+                        "step": self.state.step,
+                        "payload": {
+                            "era_index": self.state.era_index,
+                            "era_name": self.state.era_name,
+                            "required_days": self._era_required_days,
+                            "active_slots": allowed_slots,
+                        },
+                    }
+                )
+                return
+        if self.state.era_index == 0:
+            self.state.era_name = "EXPLORATION"
+
     def _eth_unlocked(self) -> bool:
         if self._eth_symbol not in self._configured_symbols:
             return False
@@ -705,15 +849,80 @@ class Engine:
             return False
         return self._eth_symbol in self.state.symbols_available
 
+    def _symbol_selection_scores(self, candidates: list[str]) -> dict[str, float]:
+        if not candidates:
+            return {}
+        rv_map: dict[str, float] = {}
+        friction_map: dict[str, float] = {}
+        tail_map: dict[str, float] = {}
+        for symbol in candidates:
+            history = self._symbol_bar_history.get(symbol, [])
+            if len(history) < 5:
+                rv_map[symbol] = 0.0
+                friction_map[symbol] = 0.0
+                tail_map[symbol] = 0.0
+                continue
+            recent = history[-120:]
+            returns = [(bar.close - bar.open) / max(bar.open, 1e-9) for bar in recent]
+            ranges = [(bar.high - bar.low) / max(bar.open, 1e-9) for bar in recent]
+            rv = volatility(returns)
+            friction = sorted(ranges)[len(ranges) // 2] if ranges else 0.0
+            ret_std = volatility(returns)
+            if ret_std <= 1e-12:
+                tail = 0.0
+            else:
+                tail = sum(1 for value in returns if abs(value) > (2.0 * ret_std)) / max(1, len(returns))
+            rv_map[symbol] = float(rv)
+            friction_map[symbol] = float(friction)
+            tail_map[symbol] = float(tail)
+
+        def _percentiles(values: dict[str, float]) -> dict[str, float]:
+            ordered = sorted(values.items(), key=lambda item: (item[1], item[0]))
+            if len(ordered) <= 1:
+                return {symbol: 0.5 for symbol in values}
+            denom = float(len(ordered) - 1)
+            return {symbol: idx / denom for idx, (symbol, _value) in enumerate(ordered)}
+
+        rv_pct = _percentiles(rv_map)
+        friction_pct = _percentiles(friction_map)
+        tail_pct = _percentiles(tail_map)
+        out: dict[str, float] = {}
+        for symbol in candidates:
+            score = (0.50 * rv_pct[symbol]) + (0.30 * (1.0 - friction_pct[symbol])) + (0.20 * (1.0 - tail_pct[symbol]))
+            out[symbol] = round(score, 6)
+        return out
+
     def _active_symbols_for_tick(self) -> list[str]:
-        symbols = [self._btc_symbol]
-        if self._eth_unlocked() and self._universe_mode in {"btc_eth", "curated_list"}:
-            symbols.append(self._eth_symbol)
-        if self._universe_mode == "curated_list":
-            for symbol in self._configured_symbols:
-                if symbol not in symbols and symbol in self.state.symbols_available and len(symbols) < max(1, self._max_symbols):
-                    symbols.append(symbol)
-        return symbols[: max(1, self._max_symbols)]
+        slots = max(1, self._max_symbols)
+        candidates: list[str] = []
+        for symbol in self._configured_symbols:
+            if symbol not in self.state.symbols_available:
+                continue
+            if symbol == self._eth_symbol and not self._eth_unlocked():
+                continue
+            candidates.append(symbol)
+        if not candidates:
+            fallback = self._btc_symbol if self._btc_symbol in self._configured_symbols else self._configured_symbols[0]
+            self.state.active_symbol_scores = {fallback: 0.0}
+            return [fallback]
+
+        selected: list[str] = []
+        core_priority = [self._btc_symbol]
+        if self._universe_mode in {"btc_eth", "curated_list"} and self._eth_unlocked():
+            core_priority.append(self._eth_symbol)
+        for symbol in core_priority:
+            if symbol in candidates and symbol not in selected and len(selected) < slots:
+                selected.append(symbol)
+
+        remaining = [symbol for symbol in candidates if symbol not in selected]
+        scores = self._symbol_selection_scores(remaining if self._universe_mode == "curated_list" else candidates)
+        self.state.active_symbol_scores = dict(scores)
+        if remaining and len(selected) < slots:
+            ranked = sorted(remaining, key=lambda symbol: (-float(scores.get(symbol, 0.0)), symbol))
+            selected.extend(ranked[: max(0, slots - len(selected))])
+        if not selected:
+            selected = [candidates[0]]
+        return selected[:slots]
 
     def _update_drift_state(self) -> None:
         report = compute_drift_report(
@@ -721,23 +930,43 @@ class Engine:
             self._drift_current_returns,
             green_threshold=self._drift_green_threshold,
             red_threshold=self._drift_red_threshold,
+            w_jsd=self._drift_weights["jsd"],
+            w_psi=self._drift_weights["psi"],
+            w_corr=self._drift_weights["corr"],
+            w_vol_ratio=self._drift_weights["vol_ratio"],
         )
         self._latest_drift_report = dict(report)
         self.state.drift_score = float(report.get("drift_score", 0.0))
         self.state.drift_state = str(report.get("drift_state", "GREEN")).upper()
         self.state.drift_reason = str(report.get("reason", ""))
+        symbol_states_raw = report.get("symbol_metrics", {})
+        if isinstance(symbol_states_raw, dict):
+            self.state.drift_symbol_states = {
+                str(symbol): str(metrics.get("drift_state", "GREEN")).upper()
+                for symbol, metrics in symbol_states_raw.items()
+                if isinstance(symbol, str) and isinstance(metrics, dict)
+            }
+        else:
+            self.state.drift_symbol_states = {}
+        contributors = report.get("top_contributors", [])
+        self.state.drift_top_contributors = [str(item) for item in contributors] if isinstance(contributors, list) else []
 
     def _ingest_symbol_returns(self, bars_by_symbol: dict[str, MarketBar]) -> None:
+        window = max(20, int(self._drift_current_window))
         for symbol, bar in bars_by_symbol.items():
             ret = (bar.close - bar.open) / max(bar.open, 1e-9)
-            baseline = self._drift_reference_returns.setdefault(symbol, [])
-            current = self._drift_current_returns.setdefault(symbol, [])
-            if len(baseline) < self._drift_reference_window:
-                baseline.append(ret)
+            series = self._drift_series.setdefault(symbol, [])
+            series.append(ret)
+            max_series = max(window * 2, int(self._drift_reference_window + self._drift_current_window))
+            if len(series) > max_series:
+                del series[0 : len(series) - max_series]
+            if len(series) >= window * 2:
+                self._drift_reference_returns[symbol] = list(series[-(2 * window) : -window])
+                self._drift_current_returns[symbol] = list(series[-window:])
             else:
-                current.append(ret)
-                if len(current) > self._drift_current_window:
-                    del current[0 : len(current) - self._drift_current_window]
+                half = len(series) // 2
+                self._drift_reference_returns[symbol] = list(series[:half])
+                self._drift_current_returns[symbol] = list(series[half:])
         self._update_drift_state()
 
     def _write_daily_drift_artifacts(self, day: str) -> None:
@@ -750,6 +979,8 @@ class Engine:
             "reason": self.state.drift_reason,
             "symbols": list(self.state.active_symbols),
             "metrics": dict(self._latest_drift_report.get("metrics", {})),
+            "symbol_metrics": dict(self._latest_drift_report.get("symbol_metrics", {})),
+            "top_contributors": list(self.state.drift_top_contributors),
         }
         export_drift_reports(
             self._drift_dir / f"drift_report_{day}.json",
@@ -759,8 +990,59 @@ class Engine:
 
     def _apply_drift_gate_overrides(self) -> None:
         drift_state = self.state.drift_state.upper()
-        if drift_state == "GREEN":
-            self._last_drift_state_emitted = "GREEN"
+        symbol_states = dict(self.state.drift_symbol_states)
+        core_symbols = {self._btc_symbol}
+        if self._eth_symbol in self._configured_symbols:
+            core_symbols.add(self._eth_symbol)
+        core_red = any(symbol_states.get(symbol, "GREEN") == "RED" for symbol in core_symbols if symbol in symbol_states)
+        red_non_core = sorted(
+            [
+                symbol
+                for symbol, state in symbol_states.items()
+                if state == "RED" and symbol not in core_symbols and symbol in self._configured_symbols
+            ]
+        )
+        for symbol in red_non_core:
+            if self._symbol_disabled_reasons.get(symbol) != "DRIFT_RED":
+                self._symbol_disabled_reasons[symbol] = "DRIFT_RED"
+                self._emit_incident(
+                    "DRIFT_RED_SYMBOL",
+                    {"symbol": symbol, "drift_score": self.state.drift_score, "reason": self.state.drift_reason},
+                )
+        for symbol, reason in list(self._symbol_disabled_reasons.items()):
+            if reason == "DRIFT_RED" and symbol not in red_non_core:
+                self._symbol_disabled_reasons.pop(symbol, None)
+                self._emit_incident("DRIFT_RECOVERED", {"symbol": symbol, "scope": "symbol"})
+                if symbol in self._configured_symbols and symbol not in self.state.symbols_available:
+                    self.state.symbols_available.append(symbol)
+
+        if core_red:
+            self._policy_current = PolicyVector(
+                tax_rate=self._policy_current.tax_rate,
+                budget_research=self._policy_current.budget_research,
+                budget_scouting=self._policy_current.budget_scouting,
+                budget_enforcement=self._policy_current.budget_enforcement,
+                budget_automation=self._policy_current.budget_automation,
+                risk_aversion=min(4, self._policy_current.risk_aversion + 1),
+                venture_cap=0.02,
+                admission_strictness=self._policy_current.admission_strictness,
+                split_tolerance=self._policy_current.split_tolerance,
+            )
+            for farm_type in list(self._farm_exposure_caps.keys()):
+                self._farm_exposure_caps[farm_type] = round(max(0.0, self._farm_exposure_caps[farm_type] * 0.70), 6)
+            venture = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
+            if venture is not None:
+                venture.daily_trade_budget = 0
+                venture.budget_remaining = 0
+                venture.weight_target = 0.0
+            if self._last_drift_state_emitted != "RED_CORE":
+                self._emit_incident(
+                    "DRIFT_RED_CORE",
+                    {"drift_score": self.state.drift_score, "reason": self.state.drift_reason, "venture_cap": 0.02},
+                )
+                self._last_drift_state_emitted = "RED_CORE"
+            self.state.disabled_symbols = sorted(self._symbol_disabled_reasons.keys())
+            self.state.symbols_available = [s for s in self.state.symbols_available if s not in self._symbol_disabled_reasons]
             return
 
         if drift_state == "YELLOW":
@@ -775,33 +1057,12 @@ class Engine:
                     {"drift_score": self.state.drift_score, "reason": self.state.drift_reason},
                 )
                 self._last_drift_state_emitted = "YELLOW"
-            return
-
-        # RED: defensive clamp, venture hard-limited.
-        self._policy_current = PolicyVector(
-            tax_rate=self._policy_current.tax_rate,
-            budget_research=self._policy_current.budget_research,
-            budget_scouting=self._policy_current.budget_scouting,
-            budget_enforcement=self._policy_current.budget_enforcement,
-            budget_automation=self._policy_current.budget_automation,
-            risk_aversion=min(4, self._policy_current.risk_aversion + 1),
-            venture_cap=0.02,
-            admission_strictness=self._policy_current.admission_strictness,
-            split_tolerance=self._policy_current.split_tolerance,
-        )
-        for farm_type in list(self._farm_exposure_caps.keys()):
-            self._farm_exposure_caps[farm_type] = round(max(0.0, self._farm_exposure_caps[farm_type] * 0.70), 6)
-        venture = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
-        if venture is not None:
-            venture.daily_trade_budget = 0
-            venture.budget_remaining = 0
-            venture.weight_target = 0.0
-        if self._last_drift_state_emitted != "RED":
-            self._emit_incident(
-                "DRIFT_GATE_RED",
-                {"drift_score": self.state.drift_score, "reason": self.state.drift_reason, "venture_cap": 0.02},
-            )
-            self._last_drift_state_emitted = "RED"
+        else:
+            if self._last_drift_state_emitted in {"YELLOW", "RED_CORE"}:
+                self._emit_incident("DRIFT_RECOVERED", {"scope": "aggregate", "drift_state": drift_state})
+            self._last_drift_state_emitted = "GREEN"
+        self.state.disabled_symbols = sorted(self._symbol_disabled_reasons.keys())
+        self.state.symbols_available = [s for s in self.state.symbols_available if s not in self._symbol_disabled_reasons]
 
     def _new_farm(self, state_id: str, farm_type: str, name: str, weight: float, symbol: str) -> Farm:
         budget = max(0, self._farm_daily_budgets.get(farm_type, 0))
@@ -1015,6 +1276,27 @@ class Engine:
                 feed_quality_state = FEED_QUALITY_STALE
             elif seq_stall_age >= self._status_seq_stall_s:
                 feed_quality_state = FEED_QUALITY_DEGRADED
+        if self.state.symbol_feed_quality:
+            core_symbols = {self._btc_symbol}
+            if self._eth_symbol in self._configured_symbols:
+                core_symbols.add(self._eth_symbol)
+            core_worst = FEED_QUALITY_HEALTHY
+            noncore_worst = FEED_QUALITY_HEALTHY
+            for symbol, sym_quality in self.state.symbol_feed_quality.items():
+                quality = str(sym_quality).upper()
+                if symbol in core_symbols:
+                    core_worst = worse_feed_quality(core_worst, quality)
+                else:
+                    noncore_worst = worse_feed_quality(noncore_worst, quality)
+            if core_worst in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+                return FEED_QUALITY_STALE
+            feed_quality_state = worse_feed_quality(feed_quality_state, core_worst)
+            if core_worst == FEED_QUALITY_HEALTHY and noncore_worst in {
+                FEED_QUALITY_DEGRADED,
+                FEED_QUALITY_STALE,
+                FEED_QUALITY_DOWN,
+            }:
+                feed_quality_state = FEED_QUALITY_DEGRADED if feed_quality_state != FEED_QUALITY_DOWN else FEED_QUALITY_DOWN
         return feed_quality_state
 
     def _poll_market_status(self) -> None:
@@ -1043,7 +1325,12 @@ class Engine:
     def _generate_bars(self, symbols: list[str]) -> dict[str, MarketBar]:
         out: dict[str, MarketBar] = {}
         for symbol in symbols:
-            out[symbol] = self._generate_bar_for_symbol(symbol)
+            bar = self._generate_bar_for_symbol(symbol)
+            out[symbol] = bar
+            history = self._symbol_bar_history.setdefault(symbol, [])
+            history.append(bar)
+            if len(history) > 720:
+                del history[0 : len(history) - 720]
         return out
 
     def update_market_data_status(self, status: dict[str, Any]) -> None:
@@ -1090,20 +1377,108 @@ class Engine:
                 self.state.binance_last_seen_wall_ts = now_wall_ts
             self.state.binance_status_seq_last = status_seq
 
-        last_close = status.get("last_kline_close_ts")
-        if isinstance(last_close, str):
-            self.state.binance_last_kline_close_ts = last_close
-            self.state.last_market_bar_close_ts = last_close
-            close_epoch = self._parse_iso_ts(last_close)
-            if close_epoch is not None:
-                if self._last_market_close_epoch is None or close_epoch > self._last_market_close_epoch:
-                    self._last_market_close_epoch = close_epoch
-                    self._last_market_close_advanced_wall_ts = self._clock()
-        else:
-            self.state.binance_last_kline_close_ts = None
-            self.state.last_market_bar_close_ts = None
+        symbol_map = status.get("symbol_status")
+        if not isinstance(symbol_map, dict):
+            symbol_map = status.get("per_symbol")
+        parsed_symbol_quality: dict[str, str] = {}
+        worst_quality = FEED_QUALITY_HEALTHY
+        worst_core_quality = FEED_QUALITY_HEALTHY
+        worst_noncore_quality = FEED_QUALITY_HEALTHY
+        core_stale = False
+        symbol_staleness_values: list[float] = []
+        symbol_gap_values: list[int] = []
+        for symbol in self._configured_symbols:
+            details = symbol_map.get(symbol) if isinstance(symbol_map, dict) else None
+            if not isinstance(details, dict):
+                continue
+            sym_ws_state = str(details.get("ws_state", details.get("feed_quality_state", "UNKNOWN"))).upper()
+            sym_staleness = self._float_or_none(details.get("staleness_s"))
+            sym_gaps = int(details.get("gaps_detected_5m", 0) or 0)
+            if sym_staleness is not None:
+                symbol_staleness_values.append(sym_staleness)
+            symbol_gap_values.append(sym_gaps)
+            sym_quality = classify_feed_quality(
+                sym_staleness,
+                sym_gaps,
+                down=sym_ws_state == FEED_QUALITY_DOWN,
+                config=FeedQualityConfig(stale_s=self._ws_stale_s, gap_hard_count_5m=self._gap_hard_count_5m),
+            )
+            sym_quality = worse_feed_quality(sym_quality, sym_ws_state)
+            parsed_symbol_quality[symbol] = sym_quality
+            worst_quality = worse_feed_quality(worst_quality, sym_quality)
+            is_core = symbol == self._btc_symbol or symbol == self._eth_symbol
+            if is_core:
+                worst_core_quality = worse_feed_quality(worst_core_quality, sym_quality)
+            else:
+                worst_noncore_quality = worse_feed_quality(worst_noncore_quality, sym_quality)
+            if is_core and sym_quality in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+                core_stale = True
+            if (not is_core) and sym_quality in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+                self._symbol_disabled_reasons[symbol] = "STALE"
+                if not self._symbol_stale_incident_active.get(symbol, False):
+                    self._emit_incident(
+                        "SYMBOL_DISABLED_STALE",
+                        {"symbol": symbol, "feed_quality": sym_quality},
+                    )
+                    self._symbol_stale_incident_active[symbol] = True
+            elif symbol in self._symbol_disabled_reasons and self._symbol_disabled_reasons[symbol] == "STALE":
+                self._symbol_disabled_reasons.pop(symbol, None)
+                if self._symbol_stale_incident_active.get(symbol, False):
+                    self._emit_incident(
+                        "SYMBOL_REENABLED",
+                        {"symbol": symbol, "feed_quality": sym_quality},
+                    )
+                self._symbol_stale_incident_active[symbol] = False
 
-        self.state.binance_feed_quality_state = self._feed_quality_from_state(now_wall_ts)
+            last_close_symbol = details.get("last_kline_close_ts")
+            if isinstance(last_close_symbol, str):
+                close_epoch = self._parse_iso_ts(last_close_symbol)
+                if close_epoch is not None:
+                    previous_epoch = self._symbol_market_close_epoch.get(symbol)
+                    if previous_epoch is None or close_epoch > previous_epoch:
+                        self._symbol_market_close_epoch[symbol] = close_epoch
+                    if self._last_market_close_epoch is None or close_epoch > self._last_market_close_epoch:
+                        self._last_market_close_epoch = close_epoch
+                        self._last_market_close_advanced_wall_ts = self._clock()
+                        self.state.last_market_bar_close_ts = last_close_symbol
+
+        if parsed_symbol_quality:
+            self.state.symbol_feed_quality = dict(parsed_symbol_quality)
+            self.state.binance_staleness_s = max(symbol_staleness_values) if symbol_staleness_values else self.state.binance_staleness_s
+            self.state.binance_gaps_detected_5m = max(symbol_gap_values) if symbol_gap_values else self.state.binance_gaps_detected_5m
+            effective_quality = worst_core_quality
+            if effective_quality == FEED_QUALITY_HEALTHY and worst_noncore_quality in {
+                FEED_QUALITY_DEGRADED,
+                FEED_QUALITY_STALE,
+                FEED_QUALITY_DOWN,
+            }:
+                effective_quality = FEED_QUALITY_DEGRADED
+            if core_stale:
+                effective_quality = FEED_QUALITY_STALE
+            self.state.binance_feed_quality_state = effective_quality
+            enabled_symbols = [symbol for symbol in self.state.symbols_available if symbol not in self._symbol_disabled_reasons]
+            if enabled_symbols:
+                self.state.symbols_available = enabled_symbols
+            self.state.disabled_symbols = sorted(self._symbol_disabled_reasons.keys())
+            if self._btc_symbol in self.state.symbol_feed_quality:
+                btc_close = symbol_map.get(self._btc_symbol, {}).get("last_kline_close_ts") if isinstance(symbol_map, dict) else None
+                if isinstance(btc_close, str):
+                    self.state.binance_last_kline_close_ts = btc_close
+        else:
+            last_close = status.get("last_kline_close_ts")
+            if isinstance(last_close, str):
+                self.state.binance_last_kline_close_ts = last_close
+                self.state.last_market_bar_close_ts = last_close
+                close_epoch = self._parse_iso_ts(last_close)
+                if close_epoch is not None:
+                    if self._last_market_close_epoch is None or close_epoch > self._last_market_close_epoch:
+                        self._last_market_close_epoch = close_epoch
+                        self._last_market_close_advanced_wall_ts = self._clock()
+            else:
+                self.state.binance_last_kline_close_ts = None
+                self.state.last_market_bar_close_ts = None
+            self.state.binance_feed_quality_state = self._feed_quality_from_state(now_wall_ts)
+
         self.state.market_data_ready = self.state.binance_feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
 
         if self.state.binance_feed_quality_state in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
@@ -1624,6 +1999,9 @@ class Engine:
                 "feed_quality_state",
                 "drift_state",
                 "active_symbols",
+                "disabled_symbols",
+                "era_name",
+                "policy_preset_name",
                 "villages_count",
                 "towns_count",
                 "cities_count",
@@ -1647,6 +2025,9 @@ class Engine:
                 "feed_quality_state": self.state.binance_feed_quality_state,
                 "drift_state": self.state.drift_state,
                 "active_symbols": ",".join(self.state.active_symbols),
+                "disabled_symbols": ",".join(self.state.disabled_symbols),
+                "era_name": self.state.era_name,
+                "policy_preset_name": self.state.policy_preset_name,
                 "villages_count": int(self.state.villages_count),
                 "towns_count": int(self.state.towns_count),
                 "cities_count": int(self.state.cities_count),
@@ -1716,6 +2097,8 @@ class Engine:
             "food_security_index": round(self.state.food_security_index, 8),
             "drift_state": self.state.drift_state,
             "drift_score": round(self.state.drift_score, 6),
+            "era_name": self.state.era_name,
+            "policy_preset_name": self.state.policy_preset_name,
             **incidents,
         }
         self._append_csv_row(
@@ -1741,6 +2124,8 @@ class Engine:
                 "venture_quarantined_count",
                 "drift_state",
                 "drift_score",
+                "era_name",
+                "policy_preset_name",
             ],
             {k: summary[k] for k in [
                 "day",
@@ -1779,7 +2164,8 @@ class Engine:
         if self._policy_schema is None:
             return
         validator = Draft202012Validator(self._policy_schema, format_checker=FormatChecker())
-        errors = sorted(validator.iter_errors(payload), key=lambda err: list(err.path))
+        normalized_payload = json.loads(json.dumps(payload), parse_float=Decimal)
+        errors = sorted(validator.iter_errors(normalized_payload), key=lambda err: list(err.path))
         if errors:
             raise ValueError(f"invalid policy_decision payload: {errors[0].message}")
 
@@ -2023,6 +2409,7 @@ class Engine:
                 "payload": {
                     "sim_day": self._current_sim_day(),
                     "generation_index": self._policy_generation_index,
+                    "preset_name": self.state.policy_preset_name,
                     "policy": selected.to_dict(),
                     "derived_farm_limits": derived_limits,
                     "reasons": reason_text,
@@ -2048,6 +2435,8 @@ class Engine:
             "last_market_bar_close_ts": self.state.last_market_bar_close_ts,
             "last_sim_bar_close_ts": self.state.last_sim_bar_close_ts,
             "binance_restart_count": self.state.binance_restart_count,
+            "symbol_feed_quality": dict(self.state.symbol_feed_quality),
+            "disabled_symbols": list(self.state.disabled_symbols),
         }
 
     def tick_sim(self) -> dict:
@@ -2092,6 +2481,11 @@ class Engine:
         self.state.execution_enabled = not self.state.execution_frozen
         if not self.state.symbols_available:
             self.state.symbols_available = list(self._configured_symbols)
+        if self._symbol_disabled_reasons:
+            self.state.symbols_available = [
+                symbol for symbol in self.state.symbols_available if symbol not in self._symbol_disabled_reasons
+            ]
+            self.state.disabled_symbols = sorted(self._symbol_disabled_reasons.keys())
         self.state.active_symbols = self._active_symbols_for_tick()
         previous_day = self._current_sim_day()
         self.state.step += 1
@@ -2176,6 +2570,14 @@ class Engine:
                 "drift_state": self.state.drift_state,
                 "drift_score": round(self.state.drift_score, 6),
                 "drift_reason": self.state.drift_reason,
+                "drift_top_contributors": list(self.state.drift_top_contributors),
+                "drift_symbol_states": dict(self.state.drift_symbol_states),
+                "symbol_feed_quality": dict(self.state.symbol_feed_quality),
+                "disabled_symbols": list(self.state.disabled_symbols),
+                "active_symbol_scores": dict(self.state.active_symbol_scores),
+                "era_index": self.state.era_index,
+                "era_name": self.state.era_name,
+                "policy_preset_name": self.state.policy_preset_name,
                 "villages_count": self.state.villages_count,
                 "towns_count": self.state.towns_count,
                 "cities_count": self.state.cities_count,
@@ -2227,6 +2629,8 @@ class Engine:
         day = closed_day or self._current_sim_day()
         if self._last_council_closed_day == day:
             return []
+        self._record_day_symbol_coverage(day)
+        self._maybe_shift_era()
 
         metrics = self._day_metrics_payload(day)
         self._update_roi_estimates(metrics)

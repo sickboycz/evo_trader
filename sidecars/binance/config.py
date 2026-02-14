@@ -5,9 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from engine_py.policy.symbols import (
+    CURATED_POLICY_STRICT,
+    DEFAULT_CURATED_BASE_ALLOWLIST,
     parse_stable_quotes,
+    parse_allowlist,
     parse_symbol_list,
     validate_btc_stable_symbol,
+    validate_symbol_for_curated_policy,
     validate_stable_symbol_with_allowlist,
 )
 
@@ -37,6 +41,9 @@ class BinanceConfig:
     universe_mode: str
     curated_symbols: tuple[str, ...]
     max_symbols: int
+    base_allowlist: tuple[str, ...]
+    quote_allowlist: tuple[str, ...]
+    curated_policy: str
 
     def validate_policy(self) -> None:
         if self.venue_mode not in {"market_data_only", "broker_trade"}:
@@ -50,13 +57,20 @@ class BinanceConfig:
             if self.execution_mode != "local_paper":
                 raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
             if self.universe_mode == "btc_only":
-                validate_btc_stable_symbol(self.trading_symbol, self.stable_quotes)
+                validate_btc_stable_symbol(self.trading_symbol, self.quote_allowlist)
             elif self.universe_mode in {"btc_eth", "curated_list"}:
-                validate_stable_symbol_with_allowlist(
+                validate_symbol_for_curated_policy(
                     self.trading_symbol,
-                    stable_quotes=self.stable_quotes,
-                    base_allowlist=("BTC", "ETH"),
+                    stable_quotes=self.quote_allowlist,
+                    base_allowlist=self.base_allowlist,
+                    curated_policy=self.curated_policy,
                 )
+                if self.universe_mode == "btc_eth":
+                    validate_stable_symbol_with_allowlist(
+                        self.trading_symbol,
+                        stable_quotes=self.quote_allowlist,
+                        base_allowlist=("BTC", "ETH"),
+                    )
             else:
                 raise ValueError("UNIVERSE_MODE must be btc_only|btc_eth|curated_list")
 
@@ -92,12 +106,21 @@ def load_env_file(path: Path) -> None:
 def from_env(env_file: str = "config/runtime.env") -> BinanceConfig:
     load_env_file(Path(env_file))
     stable_quotes = parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", ""))
-    universe_mode = os.environ.get("UNIVERSE_MODE", "btc_only").strip().lower()
-    curated_symbols = parse_symbol_list(
-        os.environ.get("CURATED_SYMBOLS", ""),
-        stable_quotes=stable_quotes,
-        base_allowlist=("BTC", "ETH"),
+    quote_allowlist = parse_stable_quotes(os.environ.get("QUOTE_ALLOWLIST", ",".join(stable_quotes)))
+    base_allowlist = parse_allowlist(
+        os.environ.get("BASE_ALLOWLIST", ""),
+        fallback=DEFAULT_CURATED_BASE_ALLOWLIST,
     )
+    curated_policy = os.environ.get("CURATED_POLICY", CURATED_POLICY_STRICT).strip().lower()
+    universe_mode = os.environ.get("UNIVERSE_MODE", "btc_only").strip().lower()
+    curated_symbols: tuple[str, ...] = ()
+    if universe_mode == "curated_list":
+        curated_symbols = parse_symbol_list(
+            os.environ.get("CURATED_SYMBOLS", ""),
+            stable_quotes=quote_allowlist,
+            base_allowlist=base_allowlist,
+            curated_policy=curated_policy,
+        )
     config = BinanceConfig(
         venue_mode=os.environ.get("VENUE_MODE", "market_data_only").strip(),
         execution_mode=os.environ.get("EXECUTION_MODE", "local_paper").strip(),
@@ -115,6 +138,9 @@ def from_env(env_file: str = "config/runtime.env") -> BinanceConfig:
         universe_mode=universe_mode,
         curated_symbols=curated_symbols,
         max_symbols=max(1, int(os.environ.get("MAX_SYMBOLS", "2"))),
+        base_allowlist=base_allowlist,
+        quote_allowlist=quote_allowlist,
+        curated_policy=curated_policy,
     )
     config.validate_policy()
     return config

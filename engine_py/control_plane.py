@@ -154,6 +154,8 @@ class ControlPlaneState:
             "gaps_detected_5m": 0,
             "bars_received_5m": 0,
             "last_kline_close_ts": None,
+            "symbols_available": [],
+            "symbol_status": {},
             "policy": "market_data_only",
         }
         if not self.binance_status_url:
@@ -192,6 +194,8 @@ class ControlPlaneState:
                 "gaps_detected_5m": int(parsed.get("gaps_detected_5m", 0) or 0),
                 "bars_received_5m": int(parsed.get("bars_received_5m", 0) or 0),
                 "last_kline_close_ts": parsed.get("last_kline_close_ts"),
+                "symbols_available": parsed.get("symbols_available", []),
+                "symbol_status": parsed.get("symbol_status", {}),
                 "policy": str(parsed.get("policy", "market_data_only")),
             }
         )
@@ -234,6 +238,26 @@ class ControlPlaneState:
         now_wall_ts = self._now_wall_ts()
         ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
         feed_quality_reported = str(binance.get("feed_quality_state", ws_state)).upper()
+        symbol_status = binance.get("symbol_status")
+        if isinstance(symbol_status, dict):
+            core_worst = FEED_QUALITY_HEALTHY
+            noncore_worst = FEED_QUALITY_HEALTHY
+            for symbol, raw in symbol_status.items():
+                if not isinstance(symbol, str) or not isinstance(raw, dict):
+                    continue
+                sym_state = str(raw.get("feed_quality_state", raw.get("ws_state", "UNKNOWN"))).upper()
+                if symbol.startswith("BTC") or symbol.startswith("ETH"):
+                    core_worst = worse_feed_quality(core_worst, sym_state)
+                else:
+                    noncore_worst = worse_feed_quality(noncore_worst, sym_state)
+            if core_worst in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+                feed_quality_reported = FEED_QUALITY_STALE
+            elif core_worst == FEED_QUALITY_HEALTHY and noncore_worst in {
+                FEED_QUALITY_STALE,
+                FEED_QUALITY_DOWN,
+                FEED_QUALITY_DEGRADED,
+            }:
+                feed_quality_reported = FEED_QUALITY_DEGRADED
         staleness_s = self._float_or_none(binance.get("staleness_s"))
         gaps_detected_5m = int(binance.get("gaps_detected_5m", 0) or 0)
         last_market_bar_close_ts = binance.get("last_kline_close_ts") if isinstance(binance.get("last_kline_close_ts"), str) else None
@@ -435,11 +459,19 @@ class ControlPlaneState:
             "fee_drag_today": tick_payload.get("fee_drag"),
             "slippage_drag_today": tick_payload.get("slippage_drag"),
             "active_symbols": tick_payload.get("active_symbols", []),
+            "disabled_symbols": tick_payload.get("disabled_symbols", []),
+            "active_symbol_scores": tick_payload.get("active_symbol_scores", {}),
             "core_allocation_split": tick_payload.get("core_allocation_split", {}),
+            "drift_top_contributors": tick_payload.get("drift_top_contributors", []),
+            "drift_symbol_states": tick_payload.get("drift_symbol_states", {}),
             "settlements": {
                 "villages": tick_payload.get("villages_count"),
                 "towns": tick_payload.get("towns_count"),
                 "cities": tick_payload.get("cities_count"),
+            },
+            "era": {
+                "index": tick_payload.get("era_index", 0),
+                "name": tick_payload.get("era_name", "EXPLORATION"),
             },
             "admin": {
                 "admin_load": tick_payload.get("admin_load"),
@@ -457,6 +489,7 @@ class ControlPlaneState:
                 "venture_cap": policy_vector.get("venture_cap"),
                 "admission_strictness": policy_vector.get("admission_strictness"),
                 "split_tolerance": policy_vector.get("split_tolerance"),
+                "preset_name": policy_payload.get("preset_name", tick_payload.get("policy_preset_name")),
                 "reasons": policy_payload.get("reasons", []),
             },
             "binance": binance_payload,
