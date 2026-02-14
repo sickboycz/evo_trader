@@ -1,71 +1,37 @@
 from __future__ import annotations
 
 import argparse
-import json
-from datetime import datetime, timezone
 from pathlib import Path
 
-
-STATE_PATH = Path("outputs/ops/state.json")
-
-
-def _load_state() -> dict:
-    if STATE_PATH.exists():
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    return {
-        "mode": "replay",
-        "paused": False,
-        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "reason": "",
-    }
-
-
-def _save_state(state: dict) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    state["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+from engine_py.ops_state import set_mode, set_paused
 
 
 def cmd_start() -> int:
-    state = _load_state()
-    state["paused"] = False
-    state["reason"] = ""
-    _save_state(state)
+    set_paused(False, reason="")
     print("ops_start_ok")
     return 0
 
 
 def cmd_stop() -> int:
-    state = _load_state()
-    state["paused"] = True
-    state["reason"] = "stopped"
-    _save_state(state)
+    set_paused(True, reason="stopped")
     print("ops_stop_ok")
     return 0
 
 
 def cmd_pause(reason: str) -> int:
-    state = _load_state()
-    state["paused"] = True
-    state["reason"] = reason
-    _save_state(state)
+    set_paused(True, reason=reason)
     print("ops_pause_ok")
     return 0
 
 
 def cmd_resume() -> int:
-    state = _load_state()
-    state["paused"] = False
-    state["reason"] = ""
-    _save_state(state)
+    set_paused(False, reason="")
     print("ops_resume_ok")
     return 0
 
 
 def cmd_switch_mode(mode: str) -> int:
-    state = _load_state()
-    state["mode"] = mode
-    _save_state(state)
+    set_mode(mode)
     print(f"ops_mode_ok mode={mode}")
     return 0
 

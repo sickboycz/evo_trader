@@ -32,6 +32,7 @@ Validation baseline (latest local run):
   - Email ingest CLI in `sidecars/email/ingest.py`.
 - Prompt 10: Complete
   - Discord control-plane bot in `sidecars/discord/bot.py`.
+  - Integrated smoke coverage via `scripts/discord_smoke.py` (started from e2e runner).
 - Prompt 11: Complete
   - Unity skeleton scenes and data source interfaces under `unity_client/Assets/`.
 - Prompt 12: Complete

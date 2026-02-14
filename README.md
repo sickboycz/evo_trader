@@ -53,8 +53,10 @@ make verify_all
 - Artifact validator: `python -m engine_py.export.validate outputs/smoke_replay`
 - Calibration runner: `python -m engine_py.calibration.run_sweep --out outputs/calibration/calibration_summary.json`
 - Control plane: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay`
+- Control plane with explicit ops state file: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay --ops-state outputs/ops/state.json`
 - Email sidecar: `python -m sidecars.email.app --since 24h --out outputs/smoke_replay/digest.json`
 - Discord sidecar: `python -m sidecars.discord.app --control-plane http://127.0.0.1:8090 --mode forward --audit-out outputs/discord/audit.ndjson`
+- Discord integration smoke: `python scripts/discord_smoke.py`
 - IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
 
 ## Implementation Status
