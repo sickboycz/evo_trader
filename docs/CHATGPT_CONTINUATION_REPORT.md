@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.9.2
+Version: 1.9.3
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `9bbbc7f`
-- Focus delivered: policy preset library import + validation + deterministic bootstrap integration (`POLICY_PRESET_ID`)
+- Baseline before this patch: `04fde1f`
+- Focus delivered: preset-derived limits table import + deterministic adaptive/venture budget derivation from core risk mapping
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -228,6 +228,14 @@ Implications:
 - `engine_py/core/simcore.py` (v1.9.2)
   - Bootstrap support for `POLICY_PRESET_ID` (+ optional `POLICY_PRESET_DIR`)
   - Preset policies are coerced into bounded engine policy space deterministically
+- `engine_py/core/simcore.py` (v1.9.3)
+  - Policy runtime now derives non-core farm trade budgets from core risk budget unless explicitly overridden:
+    - `adaptive=min(core+2, 8)`
+    - `venture=min(core+6, 10)`
+- `docs/policy/policy_preset_derived_limits.csv` + `docs/policy/policy_preset_derived_limits.md` (v1.9.3)
+  - Imported preset-to-derived-limits reference tables
+- `tests/test_policy_preset_derived_limits.py` (v1.9.3)
+  - Verifies preset rows match deterministic engine mapping + suggested budget formulas
 
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`

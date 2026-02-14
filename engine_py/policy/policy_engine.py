@@ -125,6 +125,13 @@ def derived_farm_limits_for_risk(risk_aversion: int) -> DerivedFarmLimits:
     return DERIVED_FARM_LIMITS_TABLE[rho]
 
 
+def suggested_trade_budgets_from_core(core_trades_per_day: int) -> tuple[int, int]:
+    core = max(0, int(core_trades_per_day))
+    adaptive = min(core + 2, 8)
+    venture = min(core + 6, 10)
+    return adaptive, venture
+
+
 def policy_l1_distance(a: PolicyVector, b: PolicyVector) -> float:
     return (
         abs(a.tax_rate - b.tax_rate)

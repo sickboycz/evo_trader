@@ -23,6 +23,12 @@ Budget fields are constrained to sum to `1.0`.
   - `POLICY_PRESET_ID=<PRESET_NAME>`
   - optional `POLICY_PRESET_DIR=<path>`
 - Preset policies are deterministically coerced into bounded engine policy space before use.
+- Derived limits reference exported from presets:
+  - `docs/policy/policy_preset_derived_limits.csv`
+  - `docs/policy/policy_preset_derived_limits.md`
+- Suggested budgets from core risk-derived budget:
+  - `adaptive_trades_per_day = min(core_trades_per_day + 2, 8)`
+  - `venture_trades_per_day = min(core_trades_per_day + 6, 10)`
 
 ## Bounded Deltas
 Per generation, candidate policies are constrained by:

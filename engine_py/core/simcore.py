@@ -46,6 +46,7 @@ from engine_py.policy.policy_engine import (
     derived_farm_limits_for_risk,
     normalize_reason_codes,
     policy_reasons_to_english,
+    suggested_trade_budgets_from_core,
 )
 from engine_py.policy.preset_library import get_policy_preset
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
@@ -243,6 +244,8 @@ class Engine:
             "VENTURE": int(os.environ.get("VENTURE_TRADES_PER_DAY", "10")),
         }
         self._core_trades_budget_explicit = "CORE_TRADES_PER_DAY" in os.environ
+        self._adaptive_trades_budget_explicit = "ADAPTIVE_TRADES_PER_DAY" in os.environ
+        self._venture_trades_budget_explicit = "VENTURE_TRADES_PER_DAY" in os.environ
         self._farm_min_hold_min = {
             "CORE_BTC": int(os.environ.get("CORE_MIN_HOLD_MIN", "60")),
             "ADAPTIVE": int(os.environ.get("ADAPTIVE_MIN_HOLD_MIN", "30")),
@@ -1512,10 +1515,27 @@ class Engine:
         if self._core_trades_budget_explicit:
             target_core_budget = min(target_core_budget, int(self._farm_daily_budgets["CORE_BTC"]))
         self._farm_daily_budgets["CORE_BTC"] = target_core_budget
+        suggested_adaptive_budget, suggested_venture_budget = suggested_trade_budgets_from_core(target_core_budget)
+        target_adaptive_budget = suggested_adaptive_budget
+        if self._adaptive_trades_budget_explicit:
+            target_adaptive_budget = min(target_adaptive_budget, int(self._farm_daily_budgets["ADAPTIVE"]))
+        self._farm_daily_budgets["ADAPTIVE"] = target_adaptive_budget
+        target_venture_budget = suggested_venture_budget
+        if self._venture_trades_budget_explicit:
+            target_venture_budget = min(target_venture_budget, int(self._farm_daily_budgets["VENTURE"]))
+        self._farm_daily_budgets["VENTURE"] = target_venture_budget
         core_farm = next((farm for farm in self.state.farms if farm.farm_type == "CORE_BTC"), None)
         if core_farm is not None:
             core_farm.daily_trade_budget = int(target_core_budget)
             core_farm.budget_remaining = min(int(core_farm.budget_remaining), int(target_core_budget))
+        adaptive_farm = next((farm for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), None)
+        if adaptive_farm is not None:
+            adaptive_farm.daily_trade_budget = int(target_adaptive_budget)
+            adaptive_farm.budget_remaining = min(int(adaptive_farm.budget_remaining), int(target_adaptive_budget))
+        venture_farm = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
+        if venture_farm is not None:
+            venture_farm.daily_trade_budget = int(target_venture_budget)
+            venture_farm.budget_remaining = min(int(venture_farm.budget_remaining), int(target_venture_budget))
         core = float(self._base_farm_weights.get("CORE_BTC", 0.80))
         adaptive = float(self._base_farm_weights.get("ADAPTIVE", 0.15))
         venture = min(float(policy.venture_cap), float(self._base_farm_weights.get("VENTURE", 0.05)))

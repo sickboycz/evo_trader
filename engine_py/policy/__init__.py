@@ -17,6 +17,7 @@ from engine_py.policy.policy_engine import (
     normalize_reason_codes,
     policy_reasons_to_english,
     policy_within_bounds,
+    suggested_trade_budgets_from_core,
 )
 from engine_py.policy.preset_library import (
     PolicyPreset,
@@ -42,6 +43,7 @@ __all__ = [
     "normalize_reason_codes",
     "policy_reasons_to_english",
     "policy_within_bounds",
+    "suggested_trade_budgets_from_core",
     "PolicyPreset",
     "get_policy_preset",
     "list_policy_preset_ids",
