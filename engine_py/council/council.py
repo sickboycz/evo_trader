@@ -19,7 +19,7 @@ class CouncilEngine:
         self.inertia_penalty = inertia_penalty
         self._last = CouncilDecision(risk_bias=0.5, venture_bias=0.2, confidence=0.5, reason="bootstrap")
 
-    def forecast_stub(self, moodix_score: float) -> str:
+    def forecast_regime(self, moodix_score: float) -> str:
         if moodix_score >= 0.66:
             return "favorable"
         if moodix_score >= 0.33:
@@ -34,7 +34,7 @@ class CouncilEngine:
         digest_summary: str = "",
     ) -> tuple[list[dict], str, CouncilDecision]:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        forecast = self.forecast_stub(moodix_score)
+        forecast = self.forecast_regime(moodix_score)
         rag_hits = rag_store.query("risk drawdown operations")
         rag_note = ", ".join(hit.doc_id for hit in rag_hits) if rag_hits else "none"
 

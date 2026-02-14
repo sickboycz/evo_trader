@@ -41,6 +41,7 @@ make calibration
 make smoke_unity
 make lint_unity
 make smoke_e2e
+make runtime_tests
 ```
 
 Or run everything:
@@ -54,10 +55,12 @@ make verify_all
 - Calibration runner: `python -m engine_py.calibration.run_sweep --out outputs/calibration/calibration_summary.json`
 - Control plane: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay`
 - Control plane with explicit ops state file: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay --ops-state outputs/ops/state.json`
+  - Endpoints: `GET /status /forecast /checklist /minutes /health`, `POST /pause /resume /switch-mode?mode=... /ask`
 - Email sidecar: `python -m sidecars.email.app --since 24h --out outputs/smoke_replay/digest.json`
 - Discord sidecar: `python -m sidecars.discord.app --control-plane http://127.0.0.1:8090 --mode forward --audit-out outputs/discord/audit.ndjson`
 - Discord integration smoke: `python scripts/discord_smoke.py`
 - IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
+- Binance sidecar runtime stream: `python -m sidecars.binance.app --serve --port 8011 --seed 7`
 
 ## Implementation Status
 See `docs/IMPLEMENTATION_STATUS.md` for prompt-by-prompt completion and verification details.

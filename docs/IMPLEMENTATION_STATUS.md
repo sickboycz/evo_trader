@@ -2,7 +2,7 @@
 Version: 1.0.0
 
 ## Summary
-This repository has implemented Prompt 00 through Prompt 16 with stub-first external integrations and deterministic replay-first behavior.
+This repository has implemented Prompt 00 through Prompt 16 with deterministic replay-first behavior and runtime-tested sidecar/control-plane integrations.
 
 Validation baseline (latest local run):
 - `make verify_all` -> PASS
@@ -13,7 +13,7 @@ Validation baseline (latest local run):
   - Charter docs exist and include version headers.
   - CI charter gate implemented in `.github/workflows/charter-check.yml`.
 - Prompt 01: Complete
-  - Repo scaffold, sidecar placeholders, `Makefile` bootstrap/test/smoke targets.
+  - Repo scaffold and operational `Makefile` bootstrap/test/smoke targets.
 - Prompt 02: Complete
   - Event sourcing schemas in `protocol/schemas/*.json`, validator in `engine_py/export/validate.py`.
 - Prompt 03: Complete
@@ -33,6 +33,10 @@ Validation baseline (latest local run):
 - Prompt 10: Complete
   - Discord control-plane bot in `sidecars/discord/bot.py`.
   - Integrated smoke coverage via `scripts/discord_smoke.py` (started from e2e runner).
+- Runtime integration hardening: Complete
+  - Control-plane returns computed status/forecast/checklist/ask responses from live artifacts and ops state.
+  - Binance sidecar provides deterministic runtime stream (`/next_bar`) and health endpoint.
+  - Runtime process-level tests in `scripts/runtime_tests.py`.
 - Prompt 11: Complete
   - Unity skeleton scenes and data source interfaces under `unity_client/Assets/`.
 - Prompt 12: Complete
@@ -61,6 +65,7 @@ make calibration
 make smoke_unity
 make lint_unity
 make smoke_e2e
+make runtime_tests
 ```
 
 ## Git State Milestones

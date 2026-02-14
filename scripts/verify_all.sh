@@ -8,5 +8,6 @@ make calibration
 make smoke_unity
 make lint_unity
 make smoke_e2e
+make runtime_tests
 
 echo "verify_all_ok"

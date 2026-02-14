@@ -33,3 +33,5 @@ jobs:
           make lint_unity
       - name: E2E Smoke
         run: make smoke_e2e
+      - name: Runtime Integration Tests
+        run: make runtime_tests

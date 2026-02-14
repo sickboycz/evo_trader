@@ -9,6 +9,25 @@ def main() -> int:
     cp_port = 8092
     artifact_dir = Path("outputs/smoke_replay")
     ops_state = Path("outputs/ops/state_discord_smoke.json")
+    commands_file = Path("outputs/discord/commands_smoke.txt")
+    commands_file.parent.mkdir(parents=True, exist_ok=True)
+    commands_file.write_text(
+        "\n".join(
+            [
+                "/status",
+                "/forecast",
+                "/checklist",
+                "/minutes",
+                "/ask summarize status",
+                "/switchmode paper",
+                "/pause",
+                "/resume",
+                "/switchmode replay",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     control_plane = subprocess.Popen(
         [
@@ -40,6 +59,8 @@ def main() -> int:
                 "forward",
                 "--audit-out",
                 "outputs/discord/audit.ndjson",
+                "--commands-file",
+                str(commands_file),
             ],
             check=True,
             capture_output=True,

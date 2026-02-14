@@ -69,7 +69,17 @@ class DiscordCouncilBot:
                 reply = _post_json(f"{self.control_plane_url}/pause", {})
             elif cmd == "/resume":
                 reply = _post_json(f"{self.control_plane_url}/resume", {})
+            elif cmd == "/switchmode":
+                mode = arg.strip().lower()
+                if mode not in {"replay", "paper", "live"}:
+                    reply = {"error": "invalid_mode", "detail": "use replay|paper|live"}
+                else:
+                    reply = _post_json(f"{self.control_plane_url}/switch-mode?mode={mode}", {})
             elif cmd == "/ask":
+                if not arg.strip():
+                    reply = {"error": "missing_question"}
+                    self._audit(actor, command_line, reply)
+                    return reply
                 reply = _post_json(f"{self.control_plane_url}/ask", {"q": arg})
             else:
                 reply = {"error": "unknown_command", "command": cmd}
@@ -93,7 +103,7 @@ def main() -> int:
     if args.commands_file:
         commands = Path(args.commands_file).read_text(encoding="utf-8").splitlines()
     else:
-        commands = ["/status", "/forecast", "/checklist", "/minutes", "/pause", "/resume"]
+        commands = ["/status", "/forecast", "/checklist", "/minutes", "/switchmode paper", "/pause", "/resume"]
 
     for line in commands:
         line = line.strip()

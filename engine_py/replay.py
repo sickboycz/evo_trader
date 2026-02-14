@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def run_deterministic_replay(seed: int = 7, ticks: int = 32) -> dict:
-    """Produce a deterministic placeholder snapshot for smoke testing."""
+    """Produce a deterministic replay snapshot for smoke testing."""
     nav = 100_000.0
     food_reserve = 5_000.0
 
