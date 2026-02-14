@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.9.3
+Version: 1.9.4
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `04fde1f`
-- Focus delivered: preset-derived limits table import + deterministic adaptive/venture budget derivation from core risk mapping
+- Baseline before this patch: `19bb15d`
+- Focus delivered: continuation report synchronization after preset-derived limits integration
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
