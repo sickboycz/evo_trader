@@ -20,3 +20,42 @@ This pack is a **from-scratch** architecture + implementation playbook for a Uni
 - Forward live: Moodix + local LLM with internet + Discord + daily email digest
 
 Start at: `docs/00_INDEX.md` and `prompts/00_PROMPTS_INDEX.md`.
+
+## Local Quickstart
+
+### Prerequisites
+- Python 3.11+
+- macOS/Linux shell environment
+
+### Setup
+```bash
+make bootstrap
+```
+
+### Primary Validation Commands
+```bash
+make test
+make smoke_replay
+make check_charters
+make calibration
+make smoke_unity
+make lint_unity
+make smoke_e2e
+```
+
+Or run everything:
+```bash
+make verify_all
+```
+
+## Operational Entry Points
+- Engine replay smoke: `python -m engine_py.smoke_replay --out outputs/smoke_replay`
+- Artifact validator: `python -m engine_py.export.validate outputs/smoke_replay`
+- Calibration runner: `python -m engine_py.calibration.run_sweep --out outputs/calibration/calibration_summary.json`
+- Control plane: `python -m engine_py.control_plane --port 8090 --artifact-dir outputs/smoke_replay`
+- Email sidecar: `python -m sidecars.email.app --since 24h --out outputs/smoke_replay/digest.json`
+- Discord sidecar: `python -m sidecars.discord.app --control-plane http://127.0.0.1:8090 --mode forward --audit-out outputs/discord/audit.ndjson`
+- IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
+
+## Implementation Status
+See `docs/IMPLEMENTATION_STATUS.md` for prompt-by-prompt completion and verification details.
