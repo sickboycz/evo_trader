@@ -6,6 +6,8 @@
    - `VENUE_MODE=market_data_only`
    - `EXECUTION_MODE=local_paper`
    - `LIVE_TRADING_ENABLED=0`
+   - `UNIVERSE_MODE` is one of `btc_only|btc_eth|curated_list`
+   - `MAX_SYMBOLS` remains bounded (<=2 in current phase)
 4. Validate control-plane `/status`:
    - `broker_execution_ready=false`
    - `live_trading_enabled=false`
@@ -13,6 +15,9 @@
    - `go_score_current` present
 5. Confirm posture for this cycle:
    - replay/paper only operations
+   - Binance public data only, no private endpoints, no orders
+   - farms are the only trading executors (no family/state direct trading)
+   - drift gate controls defensive posture (GREEN/YELLOW/RED)
    - advisory council decisions by default (`COUNCIL_AUTOPILOT=0`)
-   - Binance public market data only (no private endpoints, no orders)
+   - settlements/admin ladder is active but non-trading
 6. Resume once checklist is green.

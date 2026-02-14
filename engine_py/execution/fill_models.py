@@ -10,6 +10,7 @@ class MarketBar:
     high: float
     low: float
     close: float
+    symbol: str = ""
 
 
 @dataclass(frozen=True)

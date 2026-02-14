@@ -149,6 +149,10 @@ def validate_artifact_dir(path: Path, schema_dir: Path = SCHEMA_DIR) -> None:
         for policy_path in sorted(policy_dir.glob("policy_decision_*.json")):
             policy_payload = json.loads(policy_path.read_text(encoding="utf-8"))
             _validate_with_schema(policy_payload, policy_schema, f"policy_decision {policy_path.name}")
+    if "drift_dir" in manifest:
+        drift_dir = path / manifest["drift_dir"]
+        if not drift_dir.exists() or not drift_dir.is_dir():
+            raise ValueError(f"manifest: missing optional artifact directory '{manifest['drift_dir']}'")
 
     run_meta = json.loads(run_meta_path.read_text(encoding="utf-8"))
     _validate_with_schema(run_meta, _load_schema(schema_dir, "run_meta.schema.json"), "run_meta")

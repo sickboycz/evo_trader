@@ -24,6 +24,7 @@ class Holding:
 class Family:
     id: str
     name: str
+    culture: str = "default"
 
 
 @dataclass
@@ -39,6 +40,31 @@ class Settlement:
     town_id: str
     city_id: str
     state_id: str
+
+
+@dataclass
+class Village:
+    id: str
+    state_id: str
+    family_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Town:
+    id: str
+    state_id: str
+    village_ids: list[str] = field(default_factory=list)
+    quant_desks: int = 0
+    risk_desks: int = 0
+    ops_desks: int = 0
+
+
+@dataclass
+class City:
+    id: str
+    state_id: str
+    town_ids: list[str] = field(default_factory=list)
+    admin_capacity: float = 1.0
 
 
 @dataclass
@@ -68,6 +94,7 @@ class Farm:
     weight_target: float = 0.0
     weight_current: float = 0.0
     quarantined: bool = False
+    symbol_allocations: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -99,6 +126,13 @@ class EngineState:
     policy_reasons: list[str] = field(default_factory=list)
     policy_generation_index: int = 0
     policy_derived_limits: dict[str, Any] = field(default_factory=dict)
+    universe_mode: str = "btc_only"
+    active_symbols: list[str] = field(default_factory=list)
+    symbols_available: list[str] = field(default_factory=list)
+    drift_score: float = 0.0
+    drift_state: str = "GREEN"
+    drift_reason: str = ""
+    core_allocation_split: dict[str, float] = field(default_factory=dict)
     council_last_summary: str = ""
     council_last_day: str | None = None
     orders_today: int = 0
@@ -130,6 +164,13 @@ class EngineState:
     binance_marketdata_only: bool = True
     trading_symbol: str = "BTCUSDT"
     stablecoin_quotes: list[str] = field(default_factory=lambda: ["USDT", "USDC", "FDUSD", "TUSD", "BUSD", "DAI"])
+    population_total: int = 120
+    villages_count: int = 0
+    towns_count: int = 0
+    cities_count: int = 0
+    admin_capacity_total: float = 1.0
+    admin_load: float = 0.0
+    maintenance_multiplier: float = 1.0
     binance_ws_state: str = "UNKNOWN"
     binance_staleness_s: float | None = None
     binance_reconnects_total: int = 0
@@ -145,6 +186,9 @@ class EngineState:
     families: list[Family] = field(default_factory=list)
     states: list[StateNode] = field(default_factory=list)
     farms: list[Farm] = field(default_factory=list)
+    villages: list[Village] = field(default_factory=list)
+    towns: list[Town] = field(default_factory=list)
+    cities: list[City] = field(default_factory=list)
     settlement: Settlement | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
 

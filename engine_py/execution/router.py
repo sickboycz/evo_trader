@@ -81,8 +81,13 @@ class ExecutionRouter:
         return RouterDecision(accepted=True, reason="accepted_pending", fill=None, farm_id=intent.farm_id)
 
     def on_bar(self, state: EngineState, bar: MarketBar) -> list[RouterDecision]:
+        symbol_key = bar.symbol if isinstance(bar.symbol, str) and bar.symbol.strip() else "__default__"
+        return self.on_bars(state, {symbol_key: bar})
+
+    def on_bars(self, state: EngineState, bars_by_symbol: dict[str, MarketBar]) -> list[RouterDecision]:
         decisions: list[RouterDecision] = []
         still_pending: list[PendingOrder] = []
+        fallback_bar = next(iter(bars_by_symbol.values()), None)
 
         for order in self._pending:
             if order.remaining_latency > 0:
@@ -92,12 +97,19 @@ class ExecutionRouter:
                 still_pending.append(order)
                 continue
 
+            fill_bar = bars_by_symbol.get(order.intent.symbol)
+            if fill_bar is None:
+                fill_bar = fallback_bar
+            if fill_bar is None:
+                still_pending.append(order)
+                continue
+
             if order.intent.order_type == "market":
-                fill = self._build_market_fill(state, order, bar)
+                fill = self._build_market_fill(state, order, fill_bar)
                 decisions.append(RouterDecision(accepted=True, reason="filled_market", fill=fill, farm_id=order.intent.farm_id))
                 continue
 
-            fill = self._build_limit_fill(state, order, bar)
+            fill = self._build_limit_fill(state, order, fill_bar)
             if fill is not None:
                 decisions.append(RouterDecision(accepted=True, reason="filled_limit", fill=fill, farm_id=order.intent.farm_id))
                 continue
@@ -139,7 +151,7 @@ class ExecutionRouter:
             position_before=farm.holding.qty,
             cfg=self.config,
         )
-        self._apply_fill(state, farm, fill)
+        self._apply_fill(state, farm, fill, symbol=order.intent.symbol)
         return fill
 
     def _build_limit_fill(self, state: EngineState, order: PendingOrder, fill_bar: MarketBar) -> FillResult | None:
@@ -153,12 +165,15 @@ class ExecutionRouter:
         )
         if fill is None:
             return None
-        self._apply_fill(state, farm, fill)
+        self._apply_fill(state, farm, fill, symbol=order.intent.symbol)
         return fill
 
-    def _apply_fill(self, state: EngineState, farm, fill: FillResult) -> None:
+    def _apply_fill(self, state: EngineState, farm, fill: FillResult, symbol: str) -> None:
         farm.holding.qty = fill.position_after
         farm.holding.avg_price = fill.fill_price if fill.position_after != 0 else 0.0
+        if fill.position_after != 0:
+            # Keep holding symbol synced with latest active intent symbol for multi-symbol execution.
+            farm.holding.symbol = symbol
         farm.trades_today += 1
         farm.budget_remaining = max(0, int(farm.budget_remaining) - 1)
         farm.turnover_notional_total += fill.notional

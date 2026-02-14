@@ -158,6 +158,50 @@ def main() -> int:
         assert (two_day_dir / "council" / "minutes_2026-01-02.md").exists()
         assert two_day.state.go_score_current >= 0.0
 
+        multi_day_dir = Path("outputs/runtime_multi_symbol_smoke")
+        if multi_day_dir.exists():
+            shutil.rmtree(multi_day_dir)
+        multi_day = Engine(
+            seed=111,
+            mode="paper",
+            config=EngineConfig(sim_tick_minutes=60, generation_interval_minutes=6, council_interval_minutes=24),
+            market_data_gate_enabled=False,
+            farm_flip_policy=True,
+            farm_hysteresis_delta=0.0,
+            farm_confirm_steps=1,
+            artifact_dir=multi_day_dir,
+            universe_mode="btc_eth",
+            initial_population=120,
+            eth_unlock_population=150,
+        )
+        multi_day.run_steps(48)
+        day1_core_fills = [
+            evt
+            for evt in multi_day.state.events
+            if evt.get("type") == "FARM_FILL"
+            and evt.get("payload", {}).get("farm_type") in {"CORE_BTC", "CORE_ETH"}
+            and str(evt.get("ts", "")).startswith("2026-01-01")
+        ]
+        assert len(day1_core_fills) <= 4
+        assert (multi_day_dir / "drift" / "drift_report_2026-01-01.json").exists()
+        assert (multi_day_dir / "drift" / "drift_report_2026-01-02.json").exists()
+        assert multi_day.state.villages_count >= 1
+        assert multi_day.state.towns_count >= 1
+        assert multi_day.state.cities_count >= 1
+        day1_ticks = [
+            evt
+            for evt in multi_day.state.events
+            if evt.get("type") == "tick.close" and str(evt.get("ts", "")).startswith("2026-01-01")
+        ]
+        day2_ticks = [
+            evt
+            for evt in multi_day.state.events
+            if evt.get("type") == "tick.close" and str(evt.get("ts", "")).startswith("2026-01-02")
+        ]
+        assert day1_ticks and day2_ticks
+        assert all("ETHUSDT" not in (evt.get("payload", {}).get("active_symbols", [])) for evt in day1_ticks)
+        assert any("ETHUSDT" in (evt.get("payload", {}).get("active_symbols", [])) for evt in day2_ticks)
+
     finally:
         control_plane.terminate()
         binance.terminate()

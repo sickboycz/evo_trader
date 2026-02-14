@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 DEFAULT_STABLE_QUOTES: tuple[str, ...] = ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "DAI")
+DEFAULT_BASE_ALLOWLIST: tuple[str, ...] = ("BTC",)
+DEFAULT_MULTISYMBOL_ALLOWLIST: tuple[str, ...] = ("BTC", "ETH")
 
 
 def normalize_symbol(raw: str) -> str:
@@ -49,3 +51,33 @@ def validate_btc_stable_symbol(symbol: str, stable_quotes: tuple[str, ...] = DEF
     if base != "BTC":
         raise ValueError(f"TRADING_SYMBOL base must be BTC for this cycle (got {base}{quote})")
     return base, quote
+
+
+def validate_stable_symbol_with_allowlist(
+    symbol: str,
+    stable_quotes: tuple[str, ...] = DEFAULT_STABLE_QUOTES,
+    base_allowlist: tuple[str, ...] = DEFAULT_MULTISYMBOL_ALLOWLIST,
+) -> tuple[str, str]:
+    base, quote = split_symbol(symbol, stable_quotes=stable_quotes)
+    allowed = {item.strip().upper() for item in base_allowlist if item and item.strip()}
+    if base not in allowed:
+        raise ValueError(f"symbol base must be in allowlist ({','.join(sorted(allowed))})")
+    return base, quote
+
+
+def parse_symbol_list(
+    raw: str | None,
+    *,
+    stable_quotes: tuple[str, ...] = DEFAULT_STABLE_QUOTES,
+    base_allowlist: tuple[str, ...] = DEFAULT_MULTISYMBOL_ALLOWLIST,
+) -> tuple[str, ...]:
+    value = (raw or "").strip()
+    if not value:
+        return ()
+    items: list[str] = []
+    for piece in value.split(","):
+        symbol = normalize_symbol(piece)
+        validate_stable_symbol_with_allowlist(symbol, stable_quotes=stable_quotes, base_allowlist=base_allowlist)
+        if symbol not in items:
+            items.append(symbol)
+    return tuple(items)

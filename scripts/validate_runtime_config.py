@@ -4,7 +4,12 @@ import argparse
 import os
 from pathlib import Path
 
-from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+from engine_py.policy.symbols import (
+    parse_stable_quotes,
+    parse_symbol_list,
+    validate_btc_stable_symbol,
+    validate_stable_symbol_with_allowlist,
+)
 
 PROFILE_REQUIRED_KEYS = {
     "full": [
@@ -70,6 +75,9 @@ def _validate_policy() -> list[str]:
     market_data_only = _parse_bool(os.environ.get("BINANCE_MARKETDATA_ONLY", "1"))
     trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip()
     stable_quotes_raw = os.environ.get("STABLECOIN_QUOTES", "")
+    universe_mode = os.environ.get("UNIVERSE_MODE", "btc_only").strip().lower()
+    curated_raw = os.environ.get("CURATED_SYMBOLS", "")
+    max_symbols = int(os.environ.get("MAX_SYMBOLS", "2"))
 
     if venue_mode not in {"market_data_only", "broker_trade"}:
         errors.append("VENUE_MODE must be market_data_only|broker_trade")
@@ -83,9 +91,27 @@ def _validate_policy() -> list[str]:
             errors.append("BINANCE_MARKETDATA_ONLY must be 1 when VENUE_MODE=market_data_only")
         try:
             stable_quotes = parse_stable_quotes(stable_quotes_raw)
-            validate_btc_stable_symbol(trading_symbol, stable_quotes)
+            if universe_mode == "btc_only":
+                validate_btc_stable_symbol(trading_symbol, stable_quotes)
+            elif universe_mode in {"btc_eth", "curated_list"}:
+                validate_stable_symbol_with_allowlist(
+                    trading_symbol,
+                    stable_quotes=stable_quotes,
+                    base_allowlist=("BTC", "ETH"),
+                )
+                curated_symbols = parse_symbol_list(
+                    curated_raw,
+                    stable_quotes=stable_quotes,
+                    base_allowlist=("BTC", "ETH"),
+                )
+                if universe_mode == "curated_list" and not curated_symbols:
+                    errors.append("CURATED_SYMBOLS must be set when UNIVERSE_MODE=curated_list")
+            else:
+                errors.append("UNIVERSE_MODE must be btc_only|btc_eth|curated_list")
         except ValueError as exc:
             errors.append(str(exc))
+        if max_symbols < 1:
+            errors.append("MAX_SYMBOLS must be >= 1")
 
     if live:
         errors.append("LIVE_TRADING_ENABLED must be 0 in this cycle")

@@ -89,6 +89,7 @@ def test_ws_stream_ingest_payload() -> None:
     assert isinstance(status_one["instance_id"], str)
     assert status_two["status_seq"] == status_one["status_seq"] + 1
     assert status_two["feed_quality_state"] in {"HEALTHY", "DEGRADED", "STALE", "DOWN"}
+    assert "bars_received_5m" in status_two
 
 
 def test_parse_ws_closed_flag_string_false_is_not_treated_as_closed() -> None:
@@ -126,6 +127,9 @@ def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:
         ws_gap_tolerance_s=70.0,
         trading_symbol="BTCUSDT",
         stable_quotes=("USDT", "USDC"),
+        universe_mode="btc_only",
+        curated_symbols=(),
+        max_symbols=2,
     )
     args = SimpleNamespace(
         mode="ws",

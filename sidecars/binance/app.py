@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from engine_py.feed_quality import FeedQualityConfig, classify_feed_quality
-from engine_py.policy.symbols import validate_btc_stable_symbol
+from engine_py.policy.symbols import parse_symbol_list, validate_btc_stable_symbol, validate_stable_symbol_with_allowlist
 from sidecars.binance.client import BinanceRestClient
 from sidecars.binance.config import BinanceConfig, from_env
 from sidecars.redact import redact_mapping
@@ -432,7 +432,7 @@ def make_stream(args, config: BinanceConfig):
     )
 
 
-def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
+def serve_stream(host: str, port: int, stream, config: BinanceConfig, symbols_available: list[str]) -> None:
     if isinstance(stream, BinanceWSStream):
         stream.start_background()
 
@@ -446,6 +446,7 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
             payload["mode"] = "ws"
             payload["policy"] = config.policy
             payload["symbol"] = stream.symbol
+            payload["symbols_available"] = list(symbols_available)
             return payload
         static_status_seq["value"] += 1
         now_ts = time.time()
@@ -458,6 +459,7 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
             "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
             "policy": config.policy,
             "symbol": getattr(stream, "symbol", config.trading_symbol),
+            "symbols_available": list(symbols_available),
             "started": True,
             "feed_quality_state": "HEALTHY",
             "ws_state": "HEALTHY",
@@ -509,7 +511,14 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
 
 def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     client = BinanceRestClient(config)
-    base, quote = validate_btc_stable_symbol(args.symbol, config.stable_quotes)
+    if config.universe_mode == "btc_only":
+        base, quote = validate_btc_stable_symbol(args.symbol, config.stable_quotes)
+    else:
+        base, quote = validate_stable_symbol_with_allowlist(
+            args.symbol,
+            stable_quotes=config.stable_quotes,
+            base_allowlist=("BTC", "ETH"),
+        )
     probe = BinanceWSStream(
         symbol=args.symbol,
         interval=args.interval,
@@ -526,6 +535,7 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     summary: dict[str, Any] = {
         "mode": args.mode,
         "symbol": args.symbol,
+        "symbols_available": [args.symbol],
         "interval": args.interval,
         "instance_id": probe.instance_id,
         "status_seq_probe": {
@@ -619,6 +629,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Binance sidecar runtime stream")
     parser.add_argument("--mode", default="synthetic", choices=["synthetic", "replay", "ws"])
     parser.add_argument("--symbol", default="")
+    parser.add_argument("--symbols", default="")
     parser.add_argument("--interval", default="1m")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--start-ts", default="2026-01-01T00:00:00Z")
@@ -638,8 +649,25 @@ def main() -> int:
     args = parser.parse_args()
 
     config = from_env(args.env_file)
-    args.symbol = args.symbol.strip().upper() or config.trading_symbol
-    validate_btc_stable_symbol(args.symbol, config.stable_quotes)
+    explicit_symbols = parse_symbol_list(
+        args.symbols,
+        stable_quotes=config.stable_quotes,
+        base_allowlist=("BTC", "ETH"),
+    )
+    if config.universe_mode == "btc_only":
+        selected_symbol = args.symbol.strip().upper() or config.trading_symbol
+        validate_btc_stable_symbol(selected_symbol, config.stable_quotes)
+        symbols_available = [selected_symbol]
+    else:
+        selected_symbol = args.symbol.strip().upper() or config.trading_symbol
+        validate_stable_symbol_with_allowlist(
+            selected_symbol,
+            stable_quotes=config.stable_quotes,
+            base_allowlist=("BTC", "ETH"),
+        )
+        symbols_available = list(explicit_symbols) if explicit_symbols else [selected_symbol]
+    symbols_available = symbols_available[: max(1, int(config.max_symbols))]
+    args.symbol = symbols_available[0]
 
     if args.self_check:
         code, summary = run_self_check(args, config)
@@ -649,7 +677,7 @@ def main() -> int:
     stream = make_stream(args, config)
 
     if args.serve:
-        serve_stream(args.host, args.port, stream, config)
+        serve_stream(args.host, args.port, stream, config, symbols_available)
         return 0
 
     if isinstance(stream, BinanceWSStream):

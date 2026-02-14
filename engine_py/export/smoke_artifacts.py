@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 
 from engine_py.core.simcore import Engine, EngineConfig
-from engine_py.drift.metrics import export_drift_report
+from engine_py.drift.metrics import export_drift_report, export_drift_reports
 
 FRAME_FIELDS = [
     "ts",
@@ -115,6 +115,8 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
     metrics_step_path = output_dir / "metrics_step.csv"
     metrics_day_path = output_dir / "metrics_day.csv"
     drift_path = output_dir / "drift_report.json"
+    drift_dir = output_dir / "drift"
+    drift_dir.mkdir(parents=True, exist_ok=True)
     digest_path = output_dir / "digest.json"
 
     _write_json(run_meta_path, run_meta)
@@ -145,6 +147,17 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         psi=0.06 + (seed % 2) * 0.02,
         corr=0.05,
     )
+    export_drift_reports(
+        drift_dir / "drift_report_2026-01-01.json",
+        drift_dir / "drift_report_2026-01-01.md",
+        {
+            "drift_state": str(drift_report.get("go_live_state", "green")).upper(),
+            "drift_score": 0.25,
+            "reason": "smoke synthetic drift sample",
+            "symbols": ["BTCUSDT", "ETHUSDT"],
+            "metrics": dict(drift_report.get("metrics", {})),
+        },
+    )
 
     manifest = {
         "schema_version": "1.1.0",
@@ -157,6 +170,7 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         "council_dir": council_dir.name,
         "policy_decisions_dir": policy_decisions_dir.name,
         "drift_report_file": drift_path.name,
+        "drift_dir": drift_dir.name,
         "digest_file": digest_path.name,
         "metrics_step_file": metrics_step_path.name,
         "metrics_day_file": metrics_day_path.name,

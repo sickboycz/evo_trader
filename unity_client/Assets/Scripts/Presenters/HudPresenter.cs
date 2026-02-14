@@ -188,6 +188,53 @@ namespace EvoCivTrader.Presenters
             return "Council: " + safe;
         }
 
+        public static string FormatActiveSymbols(string[] symbols)
+        {
+            if (symbols == null || symbols.Length == 0)
+            {
+                return "Symbols: BTC";
+            }
+            return "Symbols: " + string.Join(", ", symbols);
+        }
+
+        public static string FormatCoreAllocationSplit(float btcWeight, float ethWeight)
+        {
+            return "Core split BTC/ETH: "
+                + btcWeight.ToString("P0", CultureInfo.InvariantCulture)
+                + "/"
+                + ethWeight.ToString("P0", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatDriftTrafficLight(string driftState)
+        {
+            string normalized = string.IsNullOrWhiteSpace(driftState) ? "UNKNOWN" : driftState.Trim().ToUpperInvariant();
+            return "Drift: " + normalized;
+        }
+
+        public static string FormatDriftReason(string reason)
+        {
+            string safe = string.IsNullOrWhiteSpace(reason) ? "aligned with reference" : reason;
+            return "Drift reason: " + safe;
+        }
+
+        public static string FormatSettlementCounts(int villages, int towns, int cities)
+        {
+            return "Settlements V/T/C: "
+                + villages.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + towns.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + cities.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatAdminLoad(float adminLoad, float maintenanceMultiplier)
+        {
+            return "Admin load: "
+                + adminLoad.ToString("N2", CultureInfo.InvariantCulture)
+                + " | Maintenance x"
+                + maintenanceMultiplier.ToString("N2", CultureInfo.InvariantCulture);
+        }
+
         public static string FormatPolicyTaxRate(float taxRate)
         {
             return "Tax rate: " + taxRate.ToString("P1", CultureInfo.InvariantCulture);

@@ -121,12 +121,22 @@ class ControlPlaneState:
 
     def _drift_payload(self) -> dict:
         drift_report = self.artifact_dir / "drift_report.json"
-        drift = self._load_json(
-            drift_report,
-            default={"go_live_state": "unknown", "paper_only": True, "reasons": ["missing_drift_report"]},
-        )
+        drift = self._load_json(drift_report, default=None)
+        if drift is None:
+            drift_dir = self.artifact_dir / "drift"
+            if drift_dir.exists() and drift_dir.is_dir():
+                files = sorted(drift_dir.glob("drift_report_*.json"))
+                if files:
+                    drift = self._load_json(files[-1], default=None)
+        if drift is None:
+            drift = {"go_live_state": "unknown", "paper_only": True, "reasons": ["missing_drift_report"]}
         if not isinstance(drift, dict):
             return {"go_live_state": "unknown", "paper_only": True, "reasons": ["invalid_drift_report"]}
+        if "drift_state" in drift and "go_live_state" not in drift:
+            state = str(drift.get("drift_state", "UNKNOWN")).lower()
+            drift["go_live_state"] = state
+            drift["paper_only"] = state == "red"
+            drift["reasons"] = [str(drift.get("reason", "drift_state"))]
         return drift
 
     def _binance_payload(self) -> dict:
@@ -404,6 +414,7 @@ class ControlPlaneState:
             "paused": paused,
             "ops_reason": ops_state.get("reason", ""),
             "drift": drift,
+            "drift_state": str(drift.get("drift_state", drift.get("go_live_state", "unknown"))).upper(),
             "go_live_state": drift.get("go_live_state", "unknown"),
             "market_data_ready": market_data_ready,
             "execution_frozen": execution_frozen,
@@ -423,6 +434,18 @@ class ControlPlaneState:
             "turnover_today": tick_payload.get("turnover_per_day"),
             "fee_drag_today": tick_payload.get("fee_drag"),
             "slippage_drag_today": tick_payload.get("slippage_drag"),
+            "active_symbols": tick_payload.get("active_symbols", []),
+            "core_allocation_split": tick_payload.get("core_allocation_split", {}),
+            "settlements": {
+                "villages": tick_payload.get("villages_count"),
+                "towns": tick_payload.get("towns_count"),
+                "cities": tick_payload.get("cities_count"),
+            },
+            "admin": {
+                "admin_load": tick_payload.get("admin_load"),
+                "maintenance_multiplier": tick_payload.get("maintenance_multiplier"),
+                "population_total": tick_payload.get("population_total"),
+            },
             "council_summary": council_payload.get("summary", ""),
             "policy_runtime": {
                 "tax_rate": policy_vector.get("tax_rate"),

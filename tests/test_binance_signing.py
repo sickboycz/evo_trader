@@ -19,6 +19,9 @@ def test_market_data_only_blocks_private_endpoint_calls() -> None:
         ws_gap_tolerance_s=70.0,
         trading_symbol="BTCUSDT",
         stable_quotes=("USDT", "USDC"),
+        universe_mode="btc_only",
+        curated_symbols=(),
+        max_symbols=2,
     )
     client = BinanceRestClient(config)
 

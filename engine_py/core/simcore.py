@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from engine_py.core.state import EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode
+from engine_py.core.state import City, EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode, Town, Village
 from engine_py.council.council_policy_suggest import suggest_policy_adjustment
 from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
@@ -37,6 +37,7 @@ from engine_py.feed_quality import (
     classify_feed_quality,
     worse_feed_quality,
 )
+from engine_py.drift.metrics import compute_drift_report, export_drift_reports
 from engine_py.policy.policy_engine import (
     PolicyConfig,
     PolicyVector,
@@ -49,7 +50,13 @@ from engine_py.policy.policy_engine import (
     suggested_trade_budgets_from_core,
 )
 from engine_py.policy.preset_library import get_policy_preset
-from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+from engine_py.policy.symbols import (
+    parse_stable_quotes,
+    parse_symbol_list,
+    split_symbol,
+    validate_btc_stable_symbol,
+    validate_stable_symbol_with_allowlist,
+)
 from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, volatility
 from engine_py.scoring.state_score import GoScoreInputs, compute_go_score
 from jsonschema import Draft202012Validator, FormatChecker
@@ -116,6 +123,12 @@ class Engine:
         venture_vol_cap: float | None = None,
         artifact_dir: Path | None = None,
         council_autopilot: bool | None = None,
+        universe_mode: str | None = None,
+        curated_symbols: tuple[str, ...] | None = None,
+        max_symbols: int | None = None,
+        eth_unlock_population: int | None = None,
+        family_count: int | None = None,
+        initial_population: int | None = None,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
@@ -226,11 +239,49 @@ class Engine:
         self._last_market_close_epoch: float | None = None
         self._last_market_close_advanced_wall_ts = 0.0
         self._last_sim_stepped_market_close_epoch: float | None = None
+        self._symbol_market_close_epoch: dict[str, float] = {}
+        self._symbol_last_price: dict[str, float] = {}
+        self._last_bars: dict[str, MarketBar] = {}
+        self._symbol_data_missing_active: dict[str, bool] = {}
+        self._drift_reference_returns: dict[str, list[float]] = {}
+        self._drift_current_returns: dict[str, list[float]] = {}
+        self._latest_drift_report: dict[str, Any] = {}
+        self._last_drift_state_emitted: str = "GREEN"
+        self._drift_reference_window = 90
+        self._drift_current_window = 90
+        self._drift_green_threshold = float(os.environ.get("DRIFT_GREEN_THRESHOLD", "0.35"))
+        self._drift_red_threshold = float(os.environ.get("DRIFT_RED_THRESHOLD", "0.70"))
+        self._drift_dir: Path | None = None
         stable_quotes = parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", ""))
         trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
-        validate_btc_stable_symbol(trading_symbol, stable_quotes)
+        self._universe_mode = (universe_mode or os.environ.get("UNIVERSE_MODE", "btc_only")).strip().lower()
+        if self._universe_mode not in {"btc_only", "btc_eth", "curated_list"}:
+            raise ValueError("UNIVERSE_MODE must be btc_only|btc_eth|curated_list")
+        if self._universe_mode == "btc_only":
+            validate_btc_stable_symbol(trading_symbol, stable_quotes)
+        else:
+            validate_stable_symbol_with_allowlist(trading_symbol, stable_quotes=stable_quotes, base_allowlist=("BTC", "ETH"))
         self._trading_symbol = trading_symbol
         self._stable_quotes = stable_quotes
+        self._max_symbols = int(os.environ.get("MAX_SYMBOLS", "2")) if max_symbols is None else int(max_symbols)
+        self._eth_unlock_population = (
+            int(os.environ.get("ETH_UNLOCK_POPULATION", "150")) if eth_unlock_population is None else int(eth_unlock_population)
+        )
+        curated_env = os.environ.get("CURATED_SYMBOLS", "")
+        curated_raw = ",".join(curated_symbols) if curated_symbols else curated_env
+        curated = parse_symbol_list(
+            curated_raw,
+            stable_quotes=stable_quotes,
+            base_allowlist=("BTC", "ETH"),
+        )
+        quote = split_symbol(self._trading_symbol, stable_quotes=stable_quotes)[1]
+        if self._universe_mode == "btc_only":
+            self._configured_symbols = (f"BTC{quote}",)
+        elif self._universe_mode == "btc_eth":
+            self._configured_symbols = (f"BTC{quote}", f"ETH{quote}")
+        else:
+            self._configured_symbols = curated if curated else (f"BTC{quote}", f"ETH{quote}")
+        self._configured_symbols = tuple(list(dict.fromkeys(self._configured_symbols))[: max(1, self._max_symbols)])
 
         core_weight = float(os.environ.get("CORE_BTC_WEIGHT", "0.80"))
         adaptive_weight = float(os.environ.get("ADAPTIVE_WEIGHT", "0.15"))
@@ -240,6 +291,7 @@ class Engine:
 
         self._farm_daily_budgets = {
             "CORE_BTC": int(os.environ.get("CORE_TRADES_PER_DAY", "4")),
+            "CORE_ETH": 0,
             "ADAPTIVE": int(os.environ.get("ADAPTIVE_TRADES_PER_DAY", "6")),
             "VENTURE": int(os.environ.get("VENTURE_TRADES_PER_DAY", "10")),
         }
@@ -248,17 +300,32 @@ class Engine:
         self._venture_trades_budget_explicit = "VENTURE_TRADES_PER_DAY" in os.environ
         self._farm_min_hold_min = {
             "CORE_BTC": int(os.environ.get("CORE_MIN_HOLD_MIN", "60")),
+            "CORE_ETH": int(os.environ.get("CORE_MIN_HOLD_MIN", "60")),
             "ADAPTIVE": int(os.environ.get("ADAPTIVE_MIN_HOLD_MIN", "30")),
             "VENTURE": int(os.environ.get("VENTURE_MIN_HOLD_MIN", "15")),
         }
 
-        family = Family(id=self.idgen.next("family"), name="Core Family")
-        state_node = StateNode(id=self.idgen.next("state"), name="Core State", family_id=family.id)
-        farms = [
-            self._new_farm(state_node.id, "CORE_BTC", "Core BTC Farm", self._farm_weights["CORE_BTC"]),
-            self._new_farm(state_node.id, "ADAPTIVE", "Adaptive Farm", self._farm_weights["ADAPTIVE"]),
-            self._new_farm(state_node.id, "VENTURE", "Venture Farm", self._farm_weights["VENTURE"]),
+        configured_family_count = int(os.environ.get("FAMILY_COUNT", "24")) if family_count is None else int(family_count)
+        configured_family_count = max(1, configured_family_count)
+        families = [
+            Family(
+                id=self.idgen.next("family"),
+                name=f"Family {index + 1}",
+                culture=f"culture_{index % 4}",
+            )
+            for index in range(configured_family_count)
         ]
+        state_node = StateNode(id=self.idgen.next("state"), name="Core State", family_id=families[0].id)
+        quote = split_symbol(self._trading_symbol, stable_quotes=self._stable_quotes)[1]
+        self._btc_symbol = f"BTC{quote}"
+        self._eth_symbol = f"ETH{quote}"
+        farms = [
+            self._new_farm(state_node.id, "CORE_BTC", "Core BTC Farm", self._farm_weights["CORE_BTC"], symbol=self._btc_symbol),
+            self._new_farm(state_node.id, "ADAPTIVE", "Adaptive Farm", self._farm_weights["ADAPTIVE"], symbol=self._btc_symbol),
+            self._new_farm(state_node.id, "VENTURE", "Venture Farm", self._farm_weights["VENTURE"], symbol=self._btc_symbol),
+        ]
+        if self._eth_symbol in self._configured_symbols and self._universe_mode in {"btc_eth", "curated_list"}:
+            farms.append(self._new_farm(state_node.id, "CORE_ETH", "Core ETH Farm", 0.0, symbol=self._eth_symbol))
         settlement = Settlement(
             village_id=self.idgen.next("village"),
             town_id=self.idgen.next("town"),
@@ -269,7 +336,7 @@ class Engine:
             run_id=run_id,
             mode=mode,
             seed=seed,
-            families=[family],
+            families=families,
             states=[state_node],
             farms=farms,
             settlement=settlement,
@@ -280,13 +347,24 @@ class Engine:
             binance_marketdata_only=os.environ.get("BINANCE_MARKETDATA_ONLY", "1").strip().lower() in {"1", "true", "yes", "on"},
             trading_symbol=self._trading_symbol,
             stablecoin_quotes=list(self._stable_quotes),
+            universe_mode=self._universe_mode,
+            population_total=(
+                int(os.environ.get("INITIAL_POPULATION", "120"))
+                if initial_population is None
+                else int(initial_population)
+            ),
         )
         if self.state.farms:
-            self.state.nav_core = next((farm.nav for farm in self.state.farms if farm.farm_type == "CORE_BTC"), 0.0)
+            self.state.nav_core = sum(farm.nav for farm in self.state.farms if farm.farm_type in {"CORE_BTC", "CORE_ETH"})
             self.state.nav_adaptive = next((farm.nav for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), 0.0)
             self.state.nav_venture = next((farm.nav for farm in self.state.farms if farm.farm_type == "VENTURE"), 0.0)
             self.state.nav_total = sum(max(0.0, farm.nav) for farm in self.state.farms)
             self.state.sim_nav = self.state.nav_total
+            self.state.core_allocation_split = {
+                farm.holding.symbol: round(farm.weight_target, 6)
+                for farm in self.state.farms
+                if farm.farm_type in {"CORE_BTC", "CORE_ETH"}
+            }
         self.state.food_total = self.state.food_reserve
         self.state.food_security_index = self.state.food_total / max(1e-9, self._food_maintenance_per_capita)
         self.state.go_score_current = 50.0
@@ -311,8 +389,17 @@ class Engine:
         self._t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self._last_event_hash: str | None = None
         self._last_bar: MarketBar | None = None
-        self._last_price = 40_000.0
         self._last_fill_step = -1
+        self.state.symbols_available = list(self._configured_symbols)
+        self.state.active_symbols = [self._btc_symbol]
+        self._symbol_last_price = {
+            self._btc_symbol: 40_000.0,
+            self._eth_symbol: 2_500.0,
+        }
+        for symbol in self._configured_symbols:
+            self._symbol_last_price.setdefault(symbol, 1_000.0)
+            self._symbol_data_missing_active[symbol] = False
+        self._rebuild_settlement_ladder()
         self.state.last_sim_step_advanced_wall_ts = self._clock() if self._market_data_gate_enabled else 0.0
         if self._market_data_gate_enabled:
             self.state.execution_frozen = True
@@ -355,6 +442,9 @@ class Engine:
                     "binance_marketdata_only": self.state.binance_marketdata_only,
                     "live_trading_enabled": self.state.live_trading_enabled,
                     "trading_symbol": self._trading_symbol,
+                    "universe_mode": self._universe_mode,
+                    "configured_symbols": list(self._configured_symbols),
+                    "active_symbols": list(self.state.active_symbols),
                     "stablecoin_quotes": list(self._stable_quotes),
                     "farm_weights": dict(self._farm_weights),
                     "farm_daily_budgets": dict(self._farm_daily_budgets),
@@ -414,6 +504,8 @@ class Engine:
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
         self._council_dir = self._artifact_dir / "council"
         self._council_dir.mkdir(parents=True, exist_ok=True)
+        self._drift_dir = self._artifact_dir / "drift"
+        self._drift_dir.mkdir(parents=True, exist_ok=True)
         self._policy_decisions_dir = self._artifact_dir / "policy_decisions"
         self._policy_decisions_dir.mkdir(parents=True, exist_ok=True)
         self._metrics_step_path = self._artifact_dir / "metrics_step.csv"
@@ -437,6 +529,11 @@ class Engine:
                 "turnover_per_day",
                 "trades_today",
                 "feed_quality_state",
+                "drift_state",
+                "active_symbols",
+                "villages_count",
+                "towns_count",
+                "cities_count",
             ],
         )
         self._write_csv_header(
@@ -460,6 +557,8 @@ class Engine:
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
+                "drift_state",
+                "drift_score",
             ],
         )
 
@@ -506,7 +605,205 @@ class Engine:
             "VENTURE": venture / total2,
         }
 
-    def _new_farm(self, state_id: str, farm_type: str, name: str, weight: float) -> Farm:
+    @staticmethod
+    def _chunk(items: list[str], size: int) -> list[list[str]]:
+        if size <= 0:
+            size = 1
+        return [items[i : i + size] for i in range(0, len(items), size)]
+
+    def _rebuild_settlement_ladder(self) -> None:
+        state_id = self.state.states[0].id if self.state.states else "state_unknown"
+        # Deterministic grouping by culture bucket then id keeps settlement topology stable across runs.
+        ordered_families = sorted(self.state.families, key=lambda family: (family.culture, family.id))
+        family_ids = [family.id for family in ordered_families]
+
+        village_size = max(10, min(30, len(family_ids) // 2 if len(family_ids) >= 20 else len(family_ids)))
+        village_groups = self._chunk(family_ids, max(1, village_size))
+        villages: list[Village] = []
+        for idx, group in enumerate(village_groups):
+            villages.append(Village(id=f"village_{idx+1:03d}", state_id=state_id, family_ids=list(group)))
+
+        town_group_size = max(1, min(6, 3 if len(villages) >= 3 else len(villages)))
+        town_groups = self._chunk([village.id for village in villages], town_group_size)
+        towns: list[Town] = []
+        for idx, group in enumerate(town_groups):
+            base_slots = max(1, len(group))
+            towns.append(
+                Town(
+                    id=f"town_{idx+1:03d}",
+                    state_id=state_id,
+                    village_ids=list(group),
+                    quant_desks=base_slots,
+                    risk_desks=base_slots,
+                    ops_desks=base_slots,
+                )
+            )
+
+        city_group_size = max(1, min(6, 3 if len(towns) >= 3 else len(towns)))
+        city_groups = self._chunk([town.id for town in towns], city_group_size)
+        cities: list[City] = []
+        for idx, group in enumerate(city_groups):
+            admin_capacity = 120.0 + 40.0 * len(group)
+            cities.append(City(id=f"city_{idx+1:03d}", state_id=state_id, town_ids=list(group), admin_capacity=admin_capacity))
+
+        self.state.villages = villages
+        self.state.towns = towns
+        self.state.cities = cities
+        self.state.villages_count = len(villages)
+        self.state.towns_count = len(towns)
+        self.state.cities_count = len(cities)
+        self.state.admin_capacity_total = max(1.0, sum(city.admin_capacity for city in cities))
+        if self.state.settlement is None and villages and towns and cities:
+            self.state.settlement = Settlement(village_id=villages[0].id, town_id=towns[0].id, city_id=cities[0].id, state_id=state_id)
+
+        for village in villages:
+            self._append_event(
+                {
+                    "type": "VILLAGE_FORMED",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {"village_id": village.id, "state_id": state_id, "families": len(village.family_ids)},
+                }
+            )
+        for town in towns:
+            self._append_event(
+                {
+                    "type": "TOWN_FORMED",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {"town_id": town.id, "state_id": state_id, "villages": len(town.village_ids)},
+                }
+            )
+        for city in cities:
+            self._append_event(
+                {
+                    "type": "CITY_FORMED",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {"city_id": city.id, "state_id": state_id, "towns": len(city.town_ids)},
+                }
+            )
+
+    def _update_admin_capacity(self) -> None:
+        total_capacity = max(1.0, sum(city.admin_capacity for city in self.state.cities))
+        self.state.admin_capacity_total = total_capacity
+        load = self.state.population_total / total_capacity
+        gamma = float(os.environ.get("ADMIN_LOAD_GAMMA", "1.2"))
+        self.state.admin_load = round(load, 6)
+        self.state.maintenance_multiplier = round(max(1.0, load**gamma), 6)
+        quant_slots = sum(town.quant_desks for town in self.state.towns)
+        risk_slots = sum(town.risk_desks for town in self.state.towns)
+        ops_slots = sum(town.ops_desks for town in self.state.towns)
+        self.state.jobs.quant_output = round(min(1.0, 0.05 * quant_slots), 6)
+        self.state.jobs.risk_output = round(min(1.0, 0.05 * risk_slots), 6)
+        self.state.jobs.ops_output = round(min(1.0, 0.05 * ops_slots), 6)
+
+    def _eth_unlocked(self) -> bool:
+        if self._eth_symbol not in self._configured_symbols:
+            return False
+        if self.state.population_total < self._eth_unlock_population:
+            return False
+        return self._eth_symbol in self.state.symbols_available
+
+    def _active_symbols_for_tick(self) -> list[str]:
+        symbols = [self._btc_symbol]
+        if self._eth_unlocked() and self._universe_mode in {"btc_eth", "curated_list"}:
+            symbols.append(self._eth_symbol)
+        if self._universe_mode == "curated_list":
+            for symbol in self._configured_symbols:
+                if symbol not in symbols and symbol in self.state.symbols_available and len(symbols) < max(1, self._max_symbols):
+                    symbols.append(symbol)
+        return symbols[: max(1, self._max_symbols)]
+
+    def _update_drift_state(self) -> None:
+        report = compute_drift_report(
+            self._drift_reference_returns,
+            self._drift_current_returns,
+            green_threshold=self._drift_green_threshold,
+            red_threshold=self._drift_red_threshold,
+        )
+        self._latest_drift_report = dict(report)
+        self.state.drift_score = float(report.get("drift_score", 0.0))
+        self.state.drift_state = str(report.get("drift_state", "GREEN")).upper()
+        self.state.drift_reason = str(report.get("reason", ""))
+
+    def _ingest_symbol_returns(self, bars_by_symbol: dict[str, MarketBar]) -> None:
+        for symbol, bar in bars_by_symbol.items():
+            ret = (bar.close - bar.open) / max(bar.open, 1e-9)
+            baseline = self._drift_reference_returns.setdefault(symbol, [])
+            current = self._drift_current_returns.setdefault(symbol, [])
+            if len(baseline) < self._drift_reference_window:
+                baseline.append(ret)
+            else:
+                current.append(ret)
+                if len(current) > self._drift_current_window:
+                    del current[0 : len(current) - self._drift_current_window]
+        self._update_drift_state()
+
+    def _write_daily_drift_artifacts(self, day: str) -> None:
+        if self._drift_dir is None:
+            return
+        payload = {
+            "day": day,
+            "drift_state": self.state.drift_state,
+            "drift_score": self.state.drift_score,
+            "reason": self.state.drift_reason,
+            "symbols": list(self.state.active_symbols),
+            "metrics": dict(self._latest_drift_report.get("metrics", {})),
+        }
+        export_drift_reports(
+            self._drift_dir / f"drift_report_{day}.json",
+            self._drift_dir / f"drift_report_{day}.md",
+            payload,
+        )
+
+    def _apply_drift_gate_overrides(self) -> None:
+        drift_state = self.state.drift_state.upper()
+        if drift_state == "GREEN":
+            self._last_drift_state_emitted = "GREEN"
+            return
+
+        if drift_state == "YELLOW":
+            for farm_type in list(self._farm_exposure_caps.keys()):
+                self._farm_exposure_caps[farm_type] = round(max(0.0, self._farm_exposure_caps[farm_type] * 0.85), 6)
+            for farm in self.state.farms:
+                farm.daily_trade_budget = max(0, int(farm.daily_trade_budget * 0.75))
+                farm.budget_remaining = min(int(farm.budget_remaining), int(farm.daily_trade_budget))
+            if self._last_drift_state_emitted != "YELLOW":
+                self._emit_incident(
+                    "DRIFT_GATE_YELLOW",
+                    {"drift_score": self.state.drift_score, "reason": self.state.drift_reason},
+                )
+                self._last_drift_state_emitted = "YELLOW"
+            return
+
+        # RED: defensive clamp, venture hard-limited.
+        self._policy_current = PolicyVector(
+            tax_rate=self._policy_current.tax_rate,
+            budget_research=self._policy_current.budget_research,
+            budget_scouting=self._policy_current.budget_scouting,
+            budget_enforcement=self._policy_current.budget_enforcement,
+            budget_automation=self._policy_current.budget_automation,
+            risk_aversion=min(4, self._policy_current.risk_aversion + 1),
+            venture_cap=0.02,
+            admission_strictness=self._policy_current.admission_strictness,
+            split_tolerance=self._policy_current.split_tolerance,
+        )
+        for farm_type in list(self._farm_exposure_caps.keys()):
+            self._farm_exposure_caps[farm_type] = round(max(0.0, self._farm_exposure_caps[farm_type] * 0.70), 6)
+        venture = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
+        if venture is not None:
+            venture.daily_trade_budget = 0
+            venture.budget_remaining = 0
+            venture.weight_target = 0.0
+        if self._last_drift_state_emitted != "RED":
+            self._emit_incident(
+                "DRIFT_GATE_RED",
+                {"drift_score": self.state.drift_score, "reason": self.state.drift_reason, "venture_cap": 0.02},
+            )
+            self._last_drift_state_emitted = "RED"
+
+    def _new_farm(self, state_id: str, farm_type: str, name: str, weight: float, symbol: str) -> Farm:
         budget = max(0, self._farm_daily_budgets.get(farm_type, 0))
         min_hold = max(0, self._farm_min_hold_min.get(farm_type, 0))
         farm_id = self.idgen.next(f"farm_{farm_type.lower()}")
@@ -516,7 +813,7 @@ class Engine:
             state_id=state_id,
             farm_type=farm_type,
             eth_unlocked=True,
-            holding=Holding(symbol=self._trading_symbol, qty=0.0, avg_price=0.0),
+            holding=Holding(symbol=symbol, qty=0.0, avg_price=0.0),
             nav=100_000.0 * max(0.0, weight),
             exposure=0.0,
             trades_today=0,
@@ -732,15 +1029,22 @@ class Engine:
         except Exception:
             self.update_market_data_status({"ws_state": "DOWN", "staleness_s": None})
 
-    def _generate_bar(self) -> MarketBar:
-        open_price = self._last_price
-        drift = self.rng_sim.uniform(-0.0035, 0.0035)
+    def _generate_bar_for_symbol(self, symbol: str) -> MarketBar:
+        open_price = self._symbol_last_price.get(symbol, 1_000.0)
+        drift_scale = 0.0035 if symbol.startswith("BTC") else 0.0045
+        drift = self.rng_sim.uniform(-drift_scale, drift_scale)
         close_price = max(1e-6, open_price * (1.0 + drift))
         spread = abs(self.rng_sim.uniform(0.00025, 0.0025))
         high = max(open_price, close_price) * (1.0 + spread)
         low = min(open_price, close_price) * (1.0 - spread)
-        self._last_price = close_price
-        return MarketBar(ts=self._ts(), open=open_price, high=high, low=low, close=close_price)
+        self._symbol_last_price[symbol] = close_price
+        return MarketBar(ts=self._ts(), open=open_price, high=high, low=low, close=close_price, symbol=symbol)
+
+    def _generate_bars(self, symbols: list[str]) -> dict[str, MarketBar]:
+        out: dict[str, MarketBar] = {}
+        for symbol in symbols:
+            out[symbol] = self._generate_bar_for_symbol(symbol)
+        return out
 
     def update_market_data_status(self, status: dict[str, Any]) -> None:
         ws_state = str(status.get("ws_state", "UNKNOWN")).upper()
@@ -749,6 +1053,10 @@ class Engine:
         self.state.binance_reconnects_total = int(status.get("reconnects_total", 0) or 0)
         self.state.binance_gaps_detected_total = int(status.get("gaps_detected_total", 0) or 0)
         self.state.binance_gaps_detected_5m = int(status.get("gaps_detected_5m", 0) or 0)
+        symbols_available = status.get("symbols_available")
+        if isinstance(symbols_available, list):
+            parsed_symbols = [str(symbol).strip().upper() for symbol in symbols_available if isinstance(symbol, str) and symbol.strip()]
+            self.state.symbols_available = [symbol for symbol in parsed_symbols if symbol in self._configured_symbols]
 
         raw_instance_id = status.get("instance_id")
         instance_id = raw_instance_id.strip() if isinstance(raw_instance_id, str) and raw_instance_id.strip() else None
@@ -983,6 +1291,7 @@ class Engine:
 
         magnitude_by_farm = {
             "CORE_BTC": min(0.40, max(0.05, farm.weight_target)),
+            "CORE_ETH": min(0.35, max(0.04, farm.weight_target + 0.02)),
             "ADAPTIVE": min(0.35, max(0.05, farm.weight_target + 0.05)),
             "VENTURE": min(0.30, max(0.03, farm.weight_target + 0.05)),
         }
@@ -1008,16 +1317,14 @@ class Engine:
             }
         )
 
-    def _route_farm_intents(self) -> None:
+    def _route_farm_intents(self, decision_bars: dict[str, MarketBar]) -> None:
         if not self.state.execution_enabled:
             return
-        if self._last_bar is None:
+        if not decision_bars:
             return
         if not self._farm_flip_policy and self.state.step % 2 != 0:
             return
 
-        decision_bar = self._last_bar
-        momentum = (decision_bar.close - decision_bar.open) / max(decision_bar.open, 1e-6)
         gate_config = FarmGateConfig(
             hysteresis_delta=self._farm_hysteresis_delta,
             confirm_steps=self._farm_confirm_steps,
@@ -1029,6 +1336,23 @@ class Engine:
         day_key = self._current_sim_day()
 
         for farm in self.state.farms:
+            symbol = farm.holding.symbol or self._trading_symbol
+            decision_bar = decision_bars.get(symbol)
+            if decision_bar is None:
+                if not self._symbol_data_missing_active.get(symbol, False):
+                    self._emit_incident(
+                        "SYMBOL_DATA_MISSING",
+                        {
+                            "symbol": symbol,
+                            "farm_id": farm.id,
+                            "farm_type": farm.farm_type,
+                            "active_symbols": list(self.state.active_symbols),
+                        },
+                    )
+                    self._symbol_data_missing_active[symbol] = True
+                continue
+            self._symbol_data_missing_active[symbol] = False
+            momentum = (decision_bar.close - decision_bar.open) / max(decision_bar.open, 1e-6)
             target_exposure = self._base_target_exposure(farm, momentum)
 
             original_budget_remaining = farm.budget_remaining
@@ -1075,7 +1399,7 @@ class Engine:
             side = "BUY" if delta_exposure > 0.0 else "SELL"
             intent = OrderIntent(
                 farm_id=farm.id,
-                symbol=self._trading_symbol,
+                symbol=symbol,
                 side=side,
                 qty=qty,
                 submitted_step=self.state.step,
@@ -1107,9 +1431,12 @@ class Engine:
                 }
             )
 
-    def _update_farm_nav_and_exposure(self, bar: MarketBar) -> None:
+    def _update_farm_nav_and_exposure(self, bars_by_symbol: dict[str, MarketBar]) -> None:
         nav_mark_delta = 0.0
         for farm in self.state.farms:
+            bar = bars_by_symbol.get(farm.holding.symbol)
+            if bar is None:
+                continue
             delta = (bar.close - bar.open) * farm.holding.qty
             farm.nav = max(0.0, farm.nav + delta)
             nav_mark_delta += delta
@@ -1117,7 +1444,9 @@ class Engine:
 
         denominator = max(self.state.sim_nav, 1.0)
         for farm in self.state.farms:
-            farm.exposure = (farm.holding.qty * bar.close) / denominator
+            bar = bars_by_symbol.get(farm.holding.symbol)
+            close_price = bar.close if bar is not None else self._symbol_last_price.get(farm.holding.symbol, 1.0)
+            farm.exposure = (farm.holding.qty * close_price) / denominator
             farm.weight_current = max(0.0, farm.nav) / denominator
 
     @staticmethod
@@ -1234,13 +1563,20 @@ class Engine:
         return max(0.0, var) ** 0.5
 
     def _update_dual_curves_state(self) -> None:
-        self.state.nav_core = next((farm.nav for farm in self.state.farms if farm.farm_type == "CORE_BTC"), 0.0)
+        self.state.nav_core = sum(farm.nav for farm in self.state.farms if farm.farm_type in {"CORE_BTC", "CORE_ETH"})
         self.state.nav_adaptive = next((farm.nav for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), 0.0)
         self.state.nav_venture = next((farm.nav for farm in self.state.farms if farm.farm_type == "VENTURE"), 0.0)
         self.state.nav_total = sum(max(0.0, farm.nav) for farm in self.state.farms)
         self.state.sim_nav = self.state.nav_total
         self.state.food_total = self.state.food_reserve
         self.state.food_security_index = self.state.food_total / max(1e-9, self._food_maintenance_per_capita)
+        total_core_weight = sum(max(0.0, farm.weight_target) for farm in self.state.farms if farm.farm_type in {"CORE_BTC", "CORE_ETH"})
+        split: dict[str, float] = {}
+        if total_core_weight > 0:
+            for farm in self.state.farms:
+                if farm.farm_type in {"CORE_BTC", "CORE_ETH"}:
+                    split[farm.holding.symbol] = round(max(0.0, farm.weight_target) / total_core_weight, 6)
+        self.state.core_allocation_split = split
 
     def _update_go_score(self) -> None:
         nav_curve = [close for _day, close in self._daily_nav_closes]
@@ -1286,6 +1622,11 @@ class Engine:
                 "turnover_per_day",
                 "trades_today",
                 "feed_quality_state",
+                "drift_state",
+                "active_symbols",
+                "villages_count",
+                "towns_count",
+                "cities_count",
             ],
             {
                 "ts": self._ts(),
@@ -1304,6 +1645,11 @@ class Engine:
                 "turnover_per_day": round(turnover_per_day, 8),
                 "trades_today": int(self.state.trades_today),
                 "feed_quality_state": self.state.binance_feed_quality_state,
+                "drift_state": self.state.drift_state,
+                "active_symbols": ",".join(self.state.active_symbols),
+                "villages_count": int(self.state.villages_count),
+                "towns_count": int(self.state.towns_count),
+                "cities_count": int(self.state.cities_count),
             },
         )
 
@@ -1368,6 +1714,8 @@ class Engine:
             "nav_close": round(nav_close, 6),
             "food_close": round(food_close, 6),
             "food_security_index": round(self.state.food_security_index, 8),
+            "drift_state": self.state.drift_state,
+            "drift_score": round(self.state.drift_score, 6),
             **incidents,
         }
         self._append_csv_row(
@@ -1391,6 +1739,8 @@ class Engine:
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
+                "drift_state",
+                "drift_score",
             ],
             {k: summary[k] for k in [
                 "day",
@@ -1411,6 +1761,8 @@ class Engine:
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
+                "drift_state",
+                "drift_score",
             ]},
         )
         return summary
@@ -1468,6 +1820,8 @@ class Engine:
             "slippage_drag": float(self.state.total_slippage_paid / max(self.state.nav_total, 1.0)),
             "food_security_index": food_security,
             "data_degraded_count": float(len([evt for evt in self.state.events[-500:] if evt.get("type") == "DATA_DEGRADED"])),
+            "data_stale_count": float(len([evt for evt in self.state.events[-500:] if evt.get("type") == "DATA_STALE"])),
+            "drift_score": float(self.state.drift_score),
         }
 
     def _roi_estimates_payload(self) -> dict[str, float]:
@@ -1508,13 +1862,21 @@ class Engine:
             self._farm_hysteresis_delta = float(derived.hysteresis)
         self._farm_exposure_caps = {
             "CORE_BTC": float(derived.core_cap),
+            "CORE_ETH": float(derived.core_cap),
             "ADAPTIVE": float(derived.adaptive_cap),
             "VENTURE": float(derived.venture_cap),
         }
         target_core_budget = int(derived.core_trades)
         if self._core_trades_budget_explicit:
             target_core_budget = min(target_core_budget, int(self._farm_daily_budgets["CORE_BTC"]))
-        self._farm_daily_budgets["CORE_BTC"] = target_core_budget
+        core_eth_enabled = self._eth_unlocked() and any(farm.farm_type == "CORE_ETH" for farm in self.state.farms)
+        core_btc_budget = target_core_budget
+        core_eth_budget = 0
+        if core_eth_enabled:
+            core_btc_budget = (target_core_budget + 1) // 2
+            core_eth_budget = target_core_budget - core_btc_budget
+        self._farm_daily_budgets["CORE_BTC"] = core_btc_budget
+        self._farm_daily_budgets["CORE_ETH"] = core_eth_budget
         suggested_adaptive_budget, suggested_venture_budget = suggested_trade_budgets_from_core(target_core_budget)
         target_adaptive_budget = suggested_adaptive_budget
         if self._adaptive_trades_budget_explicit:
@@ -1526,8 +1888,12 @@ class Engine:
         self._farm_daily_budgets["VENTURE"] = target_venture_budget
         core_farm = next((farm for farm in self.state.farms if farm.farm_type == "CORE_BTC"), None)
         if core_farm is not None:
-            core_farm.daily_trade_budget = int(target_core_budget)
-            core_farm.budget_remaining = min(int(core_farm.budget_remaining), int(target_core_budget))
+            core_farm.daily_trade_budget = int(core_btc_budget)
+            core_farm.budget_remaining = min(int(core_farm.budget_remaining), int(core_btc_budget))
+        core_eth_farm = next((farm for farm in self.state.farms if farm.farm_type == "CORE_ETH"), None)
+        if core_eth_farm is not None:
+            core_eth_farm.daily_trade_budget = int(core_eth_budget)
+            core_eth_farm.budget_remaining = min(int(core_eth_farm.budget_remaining), int(core_eth_budget))
         adaptive_farm = next((farm for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), None)
         if adaptive_farm is not None:
             adaptive_farm.daily_trade_budget = int(target_adaptive_budget)
@@ -1540,8 +1906,17 @@ class Engine:
         adaptive = float(self._base_farm_weights.get("ADAPTIVE", 0.15))
         venture = min(float(policy.venture_cap), float(self._base_farm_weights.get("VENTURE", 0.05)))
         self._base_farm_weights = self._normalize_farm_weights(core, adaptive, venture)
+        if core_eth_enabled:
+            core_split = max(0.0, self._base_farm_weights.get("CORE_BTC", 0.0))
+            self._farm_weights["CORE_BTC"] = round(core_split * 0.5, 6)
+            self._farm_weights["CORE_ETH"] = round(core_split * 0.5, 6)
+        else:
+            self._farm_weights["CORE_BTC"] = self._base_farm_weights.get("CORE_BTC", 0.0)
+            self._farm_weights["CORE_ETH"] = 0.0
+        self._farm_weights["ADAPTIVE"] = self._base_farm_weights.get("ADAPTIVE", 0.0)
+        self._farm_weights["VENTURE"] = self._base_farm_weights.get("VENTURE", 0.0)
         if not self.state.venture_quarantine_active:
-            self._apply_runtime_farm_weights(dict(self._base_farm_weights), venture_quarantined=False)
+            self._apply_runtime_farm_weights(dict(self._farm_weights), venture_quarantined=False)
         self.state.policy_current = policy.to_dict()
         self.state.policy_derived_limits = derived.to_dict()
         return derived.to_dict()
@@ -1564,7 +1939,9 @@ class Engine:
             "admission_step": int(self._policy_config.admission_step),
             "split_step": int(self._policy_config.split_step),
         }
-        core_trades = int(derived_limits.get("core_trades", self._farm_daily_budgets.get("CORE_BTC", 0)))
+        core_trades = int(derived_limits.get("core_trades", 0))
+        if core_trades <= 0:
+            core_trades = int(self._farm_daily_budgets.get("CORE_BTC", 0)) + int(self._farm_daily_budgets.get("CORE_ETH", 0))
         adaptive_trades = int(self._farm_daily_budgets.get("ADAPTIVE", 0))
         venture_trades = int(self._farm_daily_budgets.get("VENTURE", 0))
         hysteresis = float(derived_limits.get("hysteresis", self._farm_hysteresis_delta))
@@ -1713,13 +2090,23 @@ class Engine:
                 self._set_execution_frozen(None)
 
         self.state.execution_enabled = not self.state.execution_frozen
+        if not self.state.symbols_available:
+            self.state.symbols_available = list(self._configured_symbols)
+        self.state.active_symbols = self._active_symbols_for_tick()
         previous_day = self._current_sim_day()
         self.state.step += 1
         self._reset_daily_trade_budgets_if_needed()
-        bar = self._generate_bar()
+        bars = self._generate_bars(self.state.active_symbols)
+        self._last_bars = dict(bars)
+        self._last_bar = bars.get(self._btc_symbol) or next(iter(bars.values()))
+        self.state.last_market_bar_close_ts = self._ts()
+        self._last_market_close_epoch = self._parse_iso_ts(self.state.last_market_bar_close_ts)
+        self._last_market_close_advanced_wall_ts = self._clock()
+        self._ingest_symbol_returns(bars)
+        self._apply_drift_gate_overrides()
 
         if self.state.execution_enabled:
-            for decision in self.router.on_bar(self.state, bar):
+            for decision in self.router.on_bars(self.state, bars):
                 if decision.accepted and decision.fill is not None:
                     farm = self.state.get_farm(decision.farm_id) if decision.farm_id else None
                     if farm is not None:
@@ -1739,10 +2126,12 @@ class Engine:
                         }
                     )
 
-        self._update_farm_nav_and_exposure(bar)
+        self._update_farm_nav_and_exposure(bars)
         self._sync_trade_counters()
         self._check_venture_quarantine()
-        self.state.food_reserve += 1.5
+        self._update_admin_capacity()
+        maintenance_drag = max(0.0, 0.1 * (self.state.maintenance_multiplier - 1.0))
+        self.state.food_reserve += max(0.0, 1.5 - maintenance_drag)
         self._update_dual_curves_state()
         self._update_go_score()
 
@@ -1782,15 +2171,24 @@ class Engine:
                 "farm_trades_today": farm_trades_today,
                 "farm_turnover_per_day": per_farm_turnover_per_day,
                 "venture_quarantine_active": self.state.venture_quarantine_active,
+                "active_symbols": list(self.state.active_symbols),
+                "core_allocation_split": dict(self.state.core_allocation_split),
+                "drift_state": self.state.drift_state,
+                "drift_score": round(self.state.drift_score, 6),
+                "drift_reason": self.state.drift_reason,
+                "villages_count": self.state.villages_count,
+                "towns_count": self.state.towns_count,
+                "cities_count": self.state.cities_count,
+                "admin_load": round(self.state.admin_load, 6),
+                "maintenance_multiplier": round(self.state.maintenance_multiplier, 6),
+                "population_total": int(self.state.population_total),
             },
         }
         self._append_event(event)
         self._append_step_metrics_artifact(fee_drag=fee_drag, slippage_drag=slippage_drag, turnover_per_day=turnover_per_day)
         if self.state.execution_enabled:
-            self._route_farm_intents()
+            self._route_farm_intents(bars)
         self._validate_trade_count_invariant()
-
-        self._last_bar = bar
 
         if self.state.step % self.config.generation_interval_minutes == 0:
             self.tick_generation()
@@ -1802,9 +2200,7 @@ class Engine:
         return event
 
     def tick_generation(self) -> dict:
-        self.state.jobs.quant_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
-        self.state.jobs.risk_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
-        self.state.jobs.ops_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
+        self._update_admin_capacity()
         self._advance_quarantine_generation()
         policy_payload = self._run_generation_policy_update()
 
@@ -1915,10 +2311,13 @@ class Engine:
         self.state.council_last_summary = suggestion.summary
         self.state.council_last_day = day
         self._write_council_artifacts(day, minutes_md, minutes_json)
+        self._write_daily_drift_artifacts(day)
         self._last_council_closed_day = day
         self.state.day += 1
+        self.state.population_total += int(os.environ.get("DAILY_POPULATION_GROWTH", "40"))
         self.state.orders_today = 0
         self.state.baseline_nav_today = self.state.sim_nav
+        self.state.active_symbols = self._active_symbols_for_tick()
         return [meeting_event, decision_event]
 
     def run_steps(self, steps: int) -> None:

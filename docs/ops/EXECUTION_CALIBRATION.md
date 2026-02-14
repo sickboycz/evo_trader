@@ -36,7 +36,13 @@ python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_ca
 
 ## Outputs
 - `outputs/calibration/exec_calibration_summary.json`
+- `outputs/calibration/calibration_summary_multi.json`
+- `outputs/calibration/recommended_defaults_multi.json`
 - Contains per-point/per-seed metrics and `recommended_defaults` + `safe_ranges`.
+- Multi-symbol calibration summary includes:
+  - `modes`: `btc_only`, `btc_eth`
+  - `safe_universes`
+  - `recommended_drift_thresholds` (`green_threshold`, `red_threshold`)
 - Runtime truth-layer artifacts per run:
   - `metrics_step.csv` (NAV/Food curves + live score context)
   - `metrics_day.csv` (daily risk/turnover/drag + Go Score)
@@ -64,10 +70,13 @@ python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_ca
 
 ## Operator Guidance
 1. Keep recommendations within reported safe ranges.
-2. Keep farms-only gate defaults conservative to preserve stable trade count:
+2. Keep `UNIVERSE_MODE` and symbol set conservative:
+   - `btc_only` until stability is verified
+   - `btc_eth` only after population unlock and drift gate remains non-red
+3. Keep farms-only gate defaults conservative to preserve stable trade count:
    - hysteresis + confirm must block noisy flips
    - min-hold + cooldown must exceed 1-minute churn
    - daily farm budgets must cap worst-case turnover
-3. Apply changes to `config/runtime.env`.
-4. Run `make runtime_tests` and `make runtime_chaos`.
-5. Keep broker execution disabled in this cycle.
+4. Apply changes to `config/runtime.env`.
+5. Run `make runtime_tests` and `make runtime_chaos`.
+6. Keep broker execution disabled in this cycle.
