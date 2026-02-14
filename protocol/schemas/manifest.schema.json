@@ -19,8 +19,11 @@
     "lookups_file": {"type": "string", "minLength": 1},
     "snapshot_file": {"type": "string", "minLength": 1},
     "council_minutes_file": {"type": "string", "minLength": 1},
+    "council_dir": {"type": "string", "minLength": 1},
     "drift_report_file": {"type": "string", "minLength": 1},
     "digest_file": {"type": "string", "minLength": 1},
+    "metrics_step_file": {"type": "string", "minLength": 1},
+    "metrics_day_file": {"type": "string", "minLength": 1},
     "counts": {
       "type": "object",
       "required": ["events", "frames"],

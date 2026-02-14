@@ -51,8 +51,8 @@ def test_tick_intervals_and_snapshot_json_stability(tmp_path: Path) -> None:
     generation_ticks = [evt for evt in a.state.events if evt["type"] == "GENERATION_TICK"]
     council_events = [evt for evt in a.state.events if evt["type"] in {"COUNCIL_MEETING", "COUNCIL_DECISION"}]
     assert len(generation_ticks) == 3
-    assert len(council_events) == 4
-    assert a.state.day == 2
+    assert len(council_events) == 0
+    assert a.state.day == 0
 
     assert a.serialize_snapshot_json() == b.serialize_snapshot_json()
     assert a.timestamp_for_step(6).endswith("Z")

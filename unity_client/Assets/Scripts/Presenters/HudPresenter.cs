@@ -147,5 +147,45 @@ namespace EvoCivTrader.Presenters
                 + " | Gate "
                 + safeReason;
         }
+
+        public static string FormatSparkline(string label, float current, string sparkline)
+        {
+            string safeSparkline = string.IsNullOrWhiteSpace(sparkline) ? "n/a" : sparkline;
+            return label + ": " + current.ToString("N2", CultureInfo.InvariantCulture) + " | " + safeSparkline;
+        }
+
+        public static string FormatGoScore(float goScore)
+        {
+            return "Go Score: " + goScore.ToString("N1", CultureInfo.InvariantCulture) + " / 100";
+        }
+
+        public static string FormatGoScoreLight(float goScore)
+        {
+            if (goScore >= 70.0f)
+            {
+                return "Go/No-Go: GREEN";
+            }
+            if (goScore >= 45.0f)
+            {
+                return "Go/No-Go: YELLOW";
+            }
+            return "Go/No-Go: RED";
+        }
+
+        public static string FormatTurnoverAndDrag(float turnoverToday, float feeDragToday, float slippageDragToday)
+        {
+            return "Turnover today: "
+                + turnoverToday.ToString("N2", CultureInfo.InvariantCulture)
+                + " | Fee drag "
+                + feeDragToday.ToString("P3", CultureInfo.InvariantCulture)
+                + " | Slip drag "
+                + slippageDragToday.ToString("P3", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatCouncilSummary(string summary)
+        {
+            string safe = string.IsNullOrWhiteSpace(summary) ? "No council summary yet." : summary;
+            return "Council: " + safe;
+        }
     }
 }

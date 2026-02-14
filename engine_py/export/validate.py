@@ -132,11 +132,15 @@ def validate_artifact_dir(path: Path, schema_dir: Path = SCHEMA_DIR) -> None:
         if manifest[field] != expected_name:
             raise ValueError(f"manifest: {field} must be '{expected_name}'")
 
-    for optional_field in ["council_minutes_file", "drift_report_file", "digest_file"]:
+    for optional_field in ["council_minutes_file", "drift_report_file", "digest_file", "metrics_step_file", "metrics_day_file"]:
         if optional_field in manifest:
             optional_path = path / manifest[optional_field]
             if not optional_path.exists():
                 raise ValueError(f"manifest: missing optional artifact file '{manifest[optional_field]}'")
+    if "council_dir" in manifest:
+        council_dir = path / manifest["council_dir"]
+        if not council_dir.exists() or not council_dir.is_dir():
+            raise ValueError(f"manifest: missing optional artifact directory '{manifest['council_dir']}'")
 
     run_meta = json.loads(run_meta_path.read_text(encoding="utf-8"))
     _validate_with_schema(run_meta, _load_schema(schema_dir, "run_meta.schema.json"), "run_meta")

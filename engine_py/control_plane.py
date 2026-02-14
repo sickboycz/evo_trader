@@ -214,6 +214,9 @@ class ControlPlaneState:
     def status_payload(self) -> dict:
         ops_state = self._load_ops()
         drift = self._drift_payload()
+        events = self._load_events()
+        latest_tick = self._latest_of_type(events, "tick.close")
+        latest_council = self._latest_of_type(events, "COUNCIL_DECISION")
         mode = ops_state.get("mode", "replay")
         paused = bool(ops_state.get("paused", False))
         binance = self._binance_payload()
@@ -390,6 +393,8 @@ class ControlPlaneState:
         binance_payload["restart_count"] = restart_count
         binance_payload["last_seen_wall_ts"] = binance_last_seen_wall_ts
         binance_payload["feed_quality_state"] = feed_quality_state
+        tick_payload = latest_tick.get("payload", {}) if isinstance(latest_tick, dict) else {}
+        council_payload = latest_council.get("payload", {}) if isinstance(latest_council, dict) else {}
 
         return {
             "mode": mode,
@@ -408,6 +413,14 @@ class ControlPlaneState:
             "paper_execution_enabled": paper_execution_enabled,
             "broker_execution_ready": broker_execution_ready,
             "live_trading_enabled": live_trading_enabled,
+            "nav_total": tick_payload.get("nav_total", tick_payload.get("sim_nav")),
+            "food_total": tick_payload.get("food_total", tick_payload.get("food_reserve")),
+            "go_score_current": tick_payload.get("go_score_current"),
+            "go_score_rolling_7d": tick_payload.get("go_score_rolling_7d"),
+            "turnover_today": tick_payload.get("turnover_per_day"),
+            "fee_drag_today": tick_payload.get("fee_drag"),
+            "slippage_drag_today": tick_payload.get("slippage_drag"),
+            "council_summary": council_payload.get("summary", ""),
             "binance": binance_payload,
             "policy": {
                 "venue_mode": self.venue_mode,

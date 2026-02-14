@@ -37,7 +37,7 @@ def _write_json(path: Path, payload: dict) -> None:
 def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    engine = Engine(seed=seed, config=EngineConfig(council_interval_minutes=max(4, ticks // 2)))
+    engine = Engine(seed=seed, config=EngineConfig(council_interval_minutes=max(4, ticks // 2)), artifact_dir=output_dir)
     frames: list[dict] = []
 
     for step in range(1, ticks + 1):
@@ -110,6 +110,9 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
     events_path = output_dir / "events.ndjson"
     frames_path = output_dir / "frames.csv"
     minutes_path = output_dir / "council_minutes.md"
+    council_dir = output_dir / "council"
+    metrics_step_path = output_dir / "metrics_step.csv"
+    metrics_day_path = output_dir / "metrics_day.csv"
     drift_path = output_dir / "drift_report.json"
     digest_path = output_dir / "digest.json"
 
@@ -150,8 +153,11 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         "lookups_file": lookups_path.name,
         "snapshot_file": snapshot_path.name,
         "council_minutes_file": minutes_path.name,
+        "council_dir": council_dir.name,
         "drift_report_file": drift_path.name,
         "digest_file": digest_path.name,
+        "metrics_step_file": metrics_step_path.name,
+        "metrics_day_file": metrics_day_path.name,
         "counts": {"events": len(engine.state.events), "frames": len(frames)},
     }
     _write_json(manifest_path, manifest)

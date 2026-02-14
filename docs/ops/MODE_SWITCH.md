@@ -9,4 +9,10 @@
 4. Validate control-plane `/status`:
    - `broker_execution_ready=false`
    - `live_trading_enabled=false`
-5. Resume once checklist is green.
+   - `paper_execution_enabled` follows feed quality and freeze state
+   - `go_score_current` present
+5. Confirm posture for this cycle:
+   - replay/paper only operations
+   - advisory council decisions by default (`COUNCIL_AUTOPILOT=0`)
+   - Binance public market data only (no private endpoints, no orders)
+6. Resume once checklist is green.

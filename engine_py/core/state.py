@@ -86,6 +86,17 @@ class EngineState:
     day: int = 0
     sim_nav: float = 100_000.0
     food_reserve: float = 5_000.0
+    nav_total: float = 100_000.0
+    food_total: float = 5_000.0
+    nav_core: float = 0.0
+    nav_adaptive: float = 0.0
+    nav_venture: float = 0.0
+    food_security_index: float = 0.0
+    go_score_current: float = 0.0
+    go_score_rolling_7d: float = 0.0
+    go_score_components: dict[str, float] = field(default_factory=dict)
+    council_last_summary: str = ""
+    council_last_day: str | None = None
     orders_today: int = 0
     baseline_nav_today: float = 100_000.0
     paused: bool = False
@@ -180,8 +191,8 @@ class EngineState:
             "farm_id": farm.id,
             "strategy_id": strategy_id,
             "project_id": project_id,
-            "sim_nav": round(self.sim_nav, 2),
-            "food_reserve": round(self.food_reserve, 2),
+            "sim_nav": round(self.nav_total, 2),
+            "food_reserve": round(self.food_total, 2),
             "risk_score": round(risk_score, 6),
             "moodix_score": round(moodix_score, 6),
             "village_id": settlement.village_id,

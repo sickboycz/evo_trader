@@ -37,6 +37,10 @@ python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_ca
 ## Outputs
 - `outputs/calibration/exec_calibration_summary.json`
 - Contains per-point/per-seed metrics and `recommended_defaults` + `safe_ranges`.
+- Runtime truth-layer artifacts per run:
+  - `metrics_step.csv` (NAV/Food curves + live score context)
+  - `metrics_day.csv` (daily risk/turnover/drag + Go Score)
+  - `council/minutes_YYYY-MM-DD.md|json`
 
 ## Metrics Reviewed
 - Sharpe, Sortino, Calmar
@@ -45,6 +49,18 @@ python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_ca
 - Fee drag and slippage drag
 - Death waves count
 - Stability score (`growth - vol - DD - turnover`)
+- Go/No-Go composite score (0..100):
+  - Calmar (25%)
+  - Sharpe (20%)
+  - Low volatility stability (20%)
+  - Low drawdown (20%)
+  - Low turnover (10%)
+  - Robustness placeholder (5%)
+
+## Dual Curves
+- `nav_total` (paper account equity) and per-farm NAV (`nav_core`, `nav_adaptive`, `nav_venture`)
+- `food_total` (state energy reserve) and `food_security_index`
+- Both are step-series artifacts for HUD sparkline replay and daily council inputs.
 
 ## Operator Guidance
 1. Keep recommendations within reported safe ranges.

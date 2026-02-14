@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.7.0
+Version: 1.8.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `beab255`
-- Focus delivered: farms-only trading, stable trade-count gates (budget/hysteresis/confirm/min-hold/cooldown), venture quarantine, and farm budget/reporting surfaces
+- Baseline before this patch: `d9cbc76`
+- Focus delivered: dual equity curves (NAV + Food), deterministic Go/No-Go score, and daily Council Lite minutes artifacts (offline/advisory)
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -137,6 +137,47 @@ Implications:
 - `engine_py/risk/metrics.py`
   - Added helper metrics for trades/day and per-farm turnover/day
 
+### Operator truth layer + council lite (v1.8.0)
+- `engine_py/core/state.py`
+  - Added dual-curve and score fields:
+    - `nav_total`, `food_total`
+    - `nav_core`, `nav_adaptive`, `nav_venture`
+    - `food_security_index`
+    - `go_score_current`, `go_score_rolling_7d`, `go_score_components`
+    - `council_last_summary`, `council_last_day`
+- `engine_py/scoring/state_score.py`
+  - Added deterministic Go Score function (`compute_go_score`) with 0..100 output and weighted components:
+    - Calmar 25%, Sharpe 20%, low-vol stability 20%, low-MDD 20%, low-turnover 10%, robustness 5%
+  - Supports calibration safe-range normalization fallback
+- `engine_py/core/simcore.py`
+  - Maintains always-on dual curves from farm NAV aggregation + food reserve
+  - Emits curve/score fields on `tick.close`
+  - Writes step/day metrics artifacts when `artifact_dir` is provided:
+    - `metrics_step.csv`
+    - `metrics_day.csv`
+  - Council Meeting Lite trigger moved to deterministic UTC day boundary
+  - Daily council inputs include NAV/Food/risk/turnover/drag/incidents/quarantine counts
+  - Writes daily minutes artifacts:
+    - `council/minutes_YYYY-MM-DD.md`
+    - `council/minutes_YYYY-MM-DD.json`
+  - Advisory-only default (`COUNCIL_AUTOPILOT=0`), bounded recommendations:
+    - risk aversion +/- 1 step
+    - venture weight within [2%, 8%]
+    - trade budgets tighten-only in this phase
+- `engine_py/council/council.py`
+  - Added `daily_meeting_lite(...)` deterministic bounded council logic
+- `engine_py/export/smoke_artifacts.py`
+  - Engine export now includes council directory + metrics files in artifact manifest
+- `engine_py/export/validate.py` and `protocol/schemas/manifest.schema.json`
+  - Validation/schema support for optional:
+    - `metrics_step_file`, `metrics_day_file`, `council_dir`
+- `engine_py/control_plane.py`
+  - `/status` now includes truth-layer fields from latest runtime tick:
+    - `nav_total`, `food_total`
+    - `go_score_current`, `go_score_rolling_7d`
+    - `turnover_today`, `fee_drag_today`, `slippage_drag_today`
+    - `council_summary`
+
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`
   - Deterministic fill model with fees/slippage/latency/limit behavior
@@ -166,6 +207,10 @@ Implications:
 - `scripts/runtime_tests.py`, `scripts/runtime_chaos_tests.py`
   - Assert feed quality + heartbeat fields and dynamic configured symbol
   - Runtime anti-scalp smoke: 1-day high-churn policy run stays within farm daily budget bounds
+  - Added 2-day integration smoke for:
+    - NAV/Food curve artifact creation
+    - Go Score availability
+    - daily council minutes artifacts for two consecutive days
   - Chaos gate supports sidecar kill/restart assertion (`RUN_CHAOS_LIVE=1`)
 - `scripts/validate_runtime_config.py`
   - Enforces runtime policy consistency, including `BTC` vs stablecoin symbol constraint
@@ -178,8 +223,12 @@ Implications:
     - per-farm budgets
     - venture quarantine badge
     - farm inspector summary row (NAV/exposure/trades/budget/next trade/gate reason)
+    - NAV/Food sparkline text
+    - Go Score + traffic-light label
+    - turnover + drag line
+    - council summary line
 - `unity_client/Assets/Scripts/TraderHudPresenter.cs`
-  - Default HUD text reflects market-data-only + local paper + farms-only posture
+  - Default HUD text reflects market-data-only + local paper + farms-only + go-score posture
 
 ## 4) New/Updated Tests
 - `tests/test_binance_signing.py` (policy blocking of private endpoint paths)
@@ -200,6 +249,9 @@ Implications:
 - `tests/test_min_hold_cooldown.py`
 - `tests/test_trade_count_matches_fills.py`
 - `tests/test_venture_quarantine.py`
+- `tests/test_dual_curves_computation.py`
+- `tests/test_go_score_math.py`
+- `tests/test_council_daily_trigger.py`
 - Existing suites remain green
 
 ## 5) Docs Updated
@@ -211,6 +263,7 @@ Implications:
 - `docs/ops/MODE_SWITCH.md`
 - `docs/ops/DISCORD_OPERATIONS.md`
 - `docs/ops/EXECUTION_CALIBRATION.md`
+- `docs/ops/MODE_SWITCH.md`
 
 ## 6) Verified Commands (current pass)
 ```bash

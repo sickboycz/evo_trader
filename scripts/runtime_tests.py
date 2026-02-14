@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
 
-from engine_py.core.simcore import Engine
+from engine_py.core.simcore import Engine, EngineConfig
 from sidecars.binance.config import from_env
 
 
@@ -132,6 +133,28 @@ def main() -> int:
         assert day1_ticks
         turnover_values = [float(evt.get("payload", {}).get("turnover_per_day", 0.0)) for evt in day1_ticks]
         assert max(turnover_values) >= 0.0
+
+        two_day_dir = Path("outputs/runtime_dual_curves_smoke")
+        if two_day_dir.exists():
+            shutil.rmtree(two_day_dir)
+        two_day = Engine(
+            seed=101,
+            mode="paper",
+            config=EngineConfig(sim_tick_minutes=60, generation_interval_minutes=6, council_interval_minutes=24),
+            market_data_gate_enabled=False,
+            farm_flip_policy=True,
+            farm_hysteresis_delta=0.0,
+            farm_confirm_steps=1,
+            artifact_dir=two_day_dir,
+        )
+        two_day.run_steps(48)
+        two_day_fills = [evt for evt in two_day.state.events if evt.get("type") == "FARM_FILL"]
+        assert len(two_day_fills) <= 2 * sum(max(0, int(farm.daily_trade_budget)) for farm in two_day.state.farms)
+        assert (two_day_dir / "metrics_step.csv").exists()
+        assert (two_day_dir / "metrics_day.csv").exists()
+        assert (two_day_dir / "council" / "minutes_2026-01-01.md").exists()
+        assert (two_day_dir / "council" / "minutes_2026-01-02.md").exists()
+        assert two_day.state.go_score_current >= 0.0
 
     finally:
         control_plane.terminate()

@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import time
+from csv import DictWriter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,8 @@ from engine_py.feed_quality import (
     worse_feed_quality,
 )
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, volatility
+from engine_py.scoring.state_score import GoScoreInputs, compute_go_score
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +100,8 @@ class Engine:
         farm_confirm_steps: int | None = None,
         cooldown_min: int | None = None,
         venture_vol_cap: float | None = None,
+        artifact_dir: Path | None = None,
+        council_autopilot: bool | None = None,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
@@ -172,9 +177,22 @@ class Engine:
         )
         self._venture_quarantine_gens = int(os.environ.get("VENTURE_QUARANTINE_GENS", "24"))
         self._venture_quarantine_weight = float(os.environ.get("VENTURE_QUARANTINE_WEIGHT", "0.02"))
+        self._food_maintenance_per_capita = float(os.environ.get("FOOD_MAINTENANCE_PER_CAPITA", "100.0"))
+        self._council_autopilot = (
+            os.environ.get("COUNCIL_AUTOPILOT", "0").strip().lower() in {"1", "true", "yes", "on"}
+            if council_autopilot is None
+            else bool(council_autopilot)
+        )
         self._ops_event_log_path = ops_event_log_path or Path(
             os.environ.get("OPS_EVENT_LOG_PATH", "outputs/ops/control_plane_events.ndjson")
         )
+        self._artifact_dir = artifact_dir
+        self._metrics_step_path: Path | None = None
+        self._metrics_day_path: Path | None = None
+        self._council_dir: Path | None = None
+        self._daily_nav_closes: list[tuple[str, float]] = []
+        self._daily_go_scores: list[tuple[str, float]] = []
+        self._go_score_safe_ranges = self._load_go_score_safe_ranges()
         self._last_market_close_epoch: float | None = None
         self._last_market_close_advanced_wall_ts = 0.0
         self._last_sim_stepped_market_close_epoch: float | None = None
@@ -230,6 +248,24 @@ class Engine:
             trading_symbol=self._trading_symbol,
             stablecoin_quotes=list(self._stable_quotes),
         )
+        if self.state.farms:
+            self.state.nav_core = next((farm.nav for farm in self.state.farms if farm.farm_type == "CORE_BTC"), 0.0)
+            self.state.nav_adaptive = next((farm.nav for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), 0.0)
+            self.state.nav_venture = next((farm.nav for farm in self.state.farms if farm.farm_type == "VENTURE"), 0.0)
+            self.state.nav_total = sum(max(0.0, farm.nav) for farm in self.state.farms)
+            self.state.sim_nav = self.state.nav_total
+        self.state.food_total = self.state.food_reserve
+        self.state.food_security_index = self.state.food_total / max(1e-9, self._food_maintenance_per_capita)
+        self.state.go_score_current = 50.0
+        self.state.go_score_rolling_7d = 50.0
+        self.state.go_score_components = {
+            "calmar": 0.5,
+            "sharpe": 0.5,
+            "stability_low_vol": 0.5,
+            "low_mdd": 0.5,
+            "low_turnover": 0.5,
+            "robustness": 0.5,
+        }
         if self.state.venue_mode == "market_data_only" and self.state.execution_mode != "local_paper":
             raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
         if self.state.live_trading_enabled:
@@ -248,6 +284,7 @@ class Engine:
         if not self._market_data_gate_enabled:
             self.state.binance_feed_quality_state = FEED_QUALITY_HEALTHY
         self.state.last_budget_reset_day = self._current_sim_day()
+        self._last_council_closed_day: str | None = None
         self._farm_fill_events_total = 0
         venture = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
         self._venture_nav_peak = float(venture.nav) if venture is not None else 0.0
@@ -288,9 +325,104 @@ class Engine:
                 },
             }
         )
+        self._init_artifact_outputs()
 
     def _default_rag_root(self, run_id: str) -> Path:
         return Path("outputs") / "rag" / run_id
+
+    def _load_go_score_safe_ranges(self) -> dict[str, list[float]]:
+        path = Path(os.environ.get("GO_SCORE_SAFE_RANGES_PATH", "outputs/calibration/exec_calibration_summary.json"))
+        if not path.exists():
+            return {}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        safe_ranges = payload.get("safe_ranges")
+        if not isinstance(safe_ranges, dict):
+            return {}
+
+        out: dict[str, list[float]] = {}
+        mapping = {
+            "calmar": "calmar",
+            "sharpe": "sharpe",
+            "turnover": "turnover",
+            "max_dd": "max_drawdown",
+        }
+        for src, dst in mapping.items():
+            raw = safe_ranges.get(src)
+            if isinstance(raw, list) and len(raw) == 2:
+                try:
+                    out[dst] = [float(raw[0]), float(raw[1])]
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    def _init_artifact_outputs(self) -> None:
+        if self._artifact_dir is None:
+            return
+        self._artifact_dir.mkdir(parents=True, exist_ok=True)
+        self._council_dir = self._artifact_dir / "council"
+        self._council_dir.mkdir(parents=True, exist_ok=True)
+        self._metrics_step_path = self._artifact_dir / "metrics_step.csv"
+        self._metrics_day_path = self._artifact_dir / "metrics_day.csv"
+        self._write_csv_header(
+            self._metrics_step_path,
+            [
+                "ts",
+                "step",
+                "day",
+                "nav_total",
+                "food_total",
+                "nav_core",
+                "nav_adaptive",
+                "nav_venture",
+                "food_security_index",
+                "go_score_current",
+                "go_score_rolling_7d",
+                "fee_drag",
+                "slippage_drag",
+                "turnover_per_day",
+                "trades_today",
+                "feed_quality_state",
+            ],
+        )
+        self._write_csv_header(
+            self._metrics_day_path,
+            [
+                "day",
+                "go_score_current",
+                "go_score_rolling_7d",
+                "sharpe",
+                "sortino",
+                "calmar",
+                "volatility",
+                "volatility_ewma",
+                "max_drawdown",
+                "turnover_trades_per_day",
+                "fee_drag",
+                "slippage_drag",
+                "nav_close",
+                "food_close",
+                "data_degraded_count",
+                "data_stale_count",
+                "venture_quarantined_count",
+            ],
+        )
+
+    @staticmethod
+    def _write_csv_header(path: Path, fieldnames: list[str]) -> None:
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+
+    @staticmethod
+    def _append_csv_row(path: Path | None, fieldnames: list[str], row: dict[str, Any]) -> None:
+        if path is None:
+            return
+        with path.open("a", encoding="utf-8", newline="") as fh:
+            writer = DictWriter(fh, fieldnames=fieldnames)
+            writer.writerow(row)
 
     def _normalize_farm_weights(self, core_weight: float, adaptive_weight: float, venture_weight: float) -> dict[str, float]:
         core = max(0.0, core_weight)
@@ -1026,6 +1158,214 @@ class Engine:
                 f"trade_count_mismatch_today trades_today={self.state.trades_today} farm_sum={expected_today}"
             )
 
+    @staticmethod
+    def _returns_from_curve(curve: list[float]) -> list[float]:
+        if len(curve) < 2:
+            return []
+        out: list[float] = []
+        for prev, curr in zip(curve[:-1], curve[1:]):
+            if prev == 0:
+                out.append(0.0)
+            else:
+                out.append((curr - prev) / prev)
+        return out
+
+    @staticmethod
+    def _ewma_volatility(returns: list[float], alpha: float = 0.94) -> float:
+        if not returns:
+            return 0.0
+        var = 0.0
+        for ret in returns:
+            var = alpha * var + (1.0 - alpha) * (ret * ret)
+        return max(0.0, var) ** 0.5
+
+    def _update_dual_curves_state(self) -> None:
+        self.state.nav_core = next((farm.nav for farm in self.state.farms if farm.farm_type == "CORE_BTC"), 0.0)
+        self.state.nav_adaptive = next((farm.nav for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), 0.0)
+        self.state.nav_venture = next((farm.nav for farm in self.state.farms if farm.farm_type == "VENTURE"), 0.0)
+        self.state.nav_total = sum(max(0.0, farm.nav) for farm in self.state.farms)
+        self.state.sim_nav = self.state.nav_total
+        self.state.food_total = self.state.food_reserve
+        self.state.food_security_index = self.state.food_total / max(1e-9, self._food_maintenance_per_capita)
+
+    def _update_go_score(self) -> None:
+        nav_curve = [close for _day, close in self._daily_nav_closes]
+        if not nav_curve:
+            nav_curve = [self.state.nav_total]
+        returns = self._returns_from_curve(nav_curve)
+        mdd = max_drawdown(nav_curve)
+        vol = volatility(returns)
+        go_inputs = GoScoreInputs(
+            calmar=calmar(returns, nav_curve),
+            sharpe=sharpe(returns),
+            volatility=vol,
+            max_drawdown=mdd,
+            turnover=float(self.state.trades_today),
+            robustness_penalty=float(1 if self.state.venture_quarantine_active else 0),
+        )
+        score, components = compute_go_score(go_inputs, safe_ranges=self._go_score_safe_ranges)
+        self.state.go_score_current = score
+        self.state.go_score_components = components
+        last7 = [s for _day, s in self._daily_go_scores[-7:]]
+        if last7:
+            self.state.go_score_rolling_7d = round(sum(last7) / len(last7), 4)
+        else:
+            self.state.go_score_rolling_7d = score
+
+    def _append_step_metrics_artifact(self, fee_drag: float, slippage_drag: float, turnover_per_day: float) -> None:
+        self._append_csv_row(
+            self._metrics_step_path,
+            [
+                "ts",
+                "step",
+                "day",
+                "nav_total",
+                "food_total",
+                "nav_core",
+                "nav_adaptive",
+                "nav_venture",
+                "food_security_index",
+                "go_score_current",
+                "go_score_rolling_7d",
+                "fee_drag",
+                "slippage_drag",
+                "turnover_per_day",
+                "trades_today",
+                "feed_quality_state",
+            ],
+            {
+                "ts": self._ts(),
+                "step": self.state.step,
+                "day": self._current_sim_day(),
+                "nav_total": round(self.state.nav_total, 6),
+                "food_total": round(self.state.food_total, 6),
+                "nav_core": round(self.state.nav_core, 6),
+                "nav_adaptive": round(self.state.nav_adaptive, 6),
+                "nav_venture": round(self.state.nav_venture, 6),
+                "food_security_index": round(self.state.food_security_index, 8),
+                "go_score_current": round(self.state.go_score_current, 4),
+                "go_score_rolling_7d": round(self.state.go_score_rolling_7d, 4),
+                "fee_drag": round(fee_drag, 8),
+                "slippage_drag": round(slippage_drag, 8),
+                "turnover_per_day": round(turnover_per_day, 8),
+                "trades_today": int(self.state.trades_today),
+                "feed_quality_state": self.state.binance_feed_quality_state,
+            },
+        )
+
+    def _events_for_day(self, day: str) -> list[dict[str, Any]]:
+        prefix = f"{day}T"
+        return [evt for evt in self.state.events if isinstance(evt.get("ts"), str) and str(evt.get("ts")).startswith(prefix)]
+
+    def _day_metrics_payload(self, day: str) -> dict[str, Any]:
+        day_events = self._events_for_day(day)
+        tick_events = [evt for evt in day_events if evt.get("type") == "tick.close"]
+        if not tick_events:
+            nav_close = self.state.nav_total
+            food_close = self.state.food_total
+        else:
+            nav_close = float(tick_events[-1].get("payload", {}).get("sim_nav", self.state.nav_total))
+            food_close = float(tick_events[-1].get("payload", {}).get("food_reserve", self.state.food_total))
+        self._daily_nav_closes.append((day, nav_close))
+        nav_curve = [close for _d, close in self._daily_nav_closes]
+        returns = self._returns_from_curve(nav_curve)
+        ewma_vol = self._ewma_volatility(returns)
+        day_fill_events = [evt for evt in day_events if evt.get("type") == "FARM_FILL"]
+        day_notional = sum(float(evt.get("payload", {}).get("notional", 0.0)) for evt in day_fill_events)
+        day_fee = sum(float(evt.get("payload", {}).get("fee", 0.0)) for evt in day_fill_events)
+        day_slip = sum(float(evt.get("payload", {}).get("slippage", 0.0)) for evt in day_fill_events)
+        day_trades = len(day_fill_events)
+        incidents = {
+            "data_degraded_count": len([evt for evt in day_events if evt.get("type") == "DATA_DEGRADED"]),
+            "data_stale_count": len([evt for evt in day_events if evt.get("type") == "DATA_STALE"]),
+            "venture_quarantined_count": len([evt for evt in day_events if evt.get("type") == "VENTURE_QUARANTINED"]),
+        }
+        go_inputs = GoScoreInputs(
+            calmar=calmar(returns, nav_curve),
+            sharpe=sharpe(returns),
+            volatility=volatility(returns),
+            max_drawdown=max_drawdown(nav_curve),
+            turnover=float(day_trades),
+            robustness_penalty=float(1 if incidents["venture_quarantined_count"] > 0 else 0),
+        )
+        go_score, components = compute_go_score(go_inputs, safe_ranges=self._go_score_safe_ranges)
+        self.state.go_score_current = go_score
+        self.state.go_score_components = components
+        self._daily_go_scores.append((day, go_score))
+        rolling7 = [score for _d, score in self._daily_go_scores[-7:]]
+        rolling7_score = round(sum(rolling7) / len(rolling7), 4) if rolling7 else go_score
+        self.state.go_score_rolling_7d = rolling7_score
+
+        summary = {
+            "day": day,
+            "go_score_current": round(go_score, 4),
+            "go_score_rolling_7d": round(rolling7_score, 4),
+            "go_score_components": dict(components),
+            "sharpe": round(sharpe(returns), 8),
+            "sortino": round(sortino(returns), 8),
+            "calmar": round(calmar(returns, nav_curve), 8),
+            "volatility": round(volatility(returns), 8),
+            "volatility_ewma": round(ewma_vol, 8),
+            "max_drawdown": round(max_drawdown(nav_curve), 8),
+            "turnover_trades_per_day": float(day_trades),
+            "turnover_notional_day": round(day_notional, 8),
+            "fee_drag": round(day_fee / max(nav_close, 1.0), 8),
+            "slippage_drag": round(day_slip / max(nav_close, 1.0), 8),
+            "nav_close": round(nav_close, 6),
+            "food_close": round(food_close, 6),
+            **incidents,
+        }
+        self._append_csv_row(
+            self._metrics_day_path,
+            [
+                "day",
+                "go_score_current",
+                "go_score_rolling_7d",
+                "sharpe",
+                "sortino",
+                "calmar",
+                "volatility",
+                "volatility_ewma",
+                "max_drawdown",
+                "turnover_trades_per_day",
+                "fee_drag",
+                "slippage_drag",
+                "nav_close",
+                "food_close",
+                "data_degraded_count",
+                "data_stale_count",
+                "venture_quarantined_count",
+            ],
+            {k: summary[k] for k in [
+                "day",
+                "go_score_current",
+                "go_score_rolling_7d",
+                "sharpe",
+                "sortino",
+                "calmar",
+                "volatility",
+                "volatility_ewma",
+                "max_drawdown",
+                "turnover_trades_per_day",
+                "fee_drag",
+                "slippage_drag",
+                "nav_close",
+                "food_close",
+                "data_degraded_count",
+                "data_stale_count",
+                "venture_quarantined_count",
+            ]},
+        )
+        return summary
+
+    def _write_council_artifacts(self, day: str, minutes_md: str, minutes_json: dict[str, Any]) -> None:
+        if self._council_dir is None:
+            return
+        md_path = self._council_dir / f"minutes_{day}.md"
+        json_path = self._council_dir / f"minutes_{day}.json"
+        md_path.write_text(minutes_md, encoding="utf-8")
+        json_path.write_text(json.dumps(minutes_json, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
     def _record_step_advanced(self, now_wall_ts: float) -> None:
         self.state.last_sim_step_advanced_wall_ts = now_wall_ts if self._market_data_gate_enabled else float(self.state.step)
         self.state.last_sim_bar_close_ts = self.state.last_market_bar_close_ts
@@ -1085,6 +1425,7 @@ class Engine:
                 self._set_execution_frozen(None)
 
         self.state.execution_enabled = not self.state.execution_frozen
+        previous_day = self._current_sim_day()
         self.state.step += 1
         self._reset_daily_trade_budgets_if_needed()
         bar = self._generate_bar()
@@ -1114,6 +1455,8 @@ class Engine:
         self._sync_trade_counters()
         self._check_venture_quarantine()
         self.state.food_reserve += 1.5
+        self._update_dual_curves_state()
+        self._update_go_score()
 
         moodix = ((self.seed + self.state.step) % 100) / 100.0
         risk_score = self.state.step / max(1, self.config.council_interval_minutes)
@@ -1133,6 +1476,14 @@ class Engine:
             "payload": {
                 "sim_nav": round(self.state.sim_nav, 2),
                 "food_reserve": round(self.state.food_reserve, 2),
+                "nav_total": round(self.state.nav_total, 2),
+                "food_total": round(self.state.food_total, 2),
+                "nav_core": round(self.state.nav_core, 2),
+                "nav_adaptive": round(self.state.nav_adaptive, 2),
+                "nav_venture": round(self.state.nav_venture, 2),
+                "food_security_index": round(self.state.food_security_index, 6),
+                "go_score_current": round(self.state.go_score_current, 4),
+                "go_score_rolling_7d": round(self.state.go_score_rolling_7d, 4),
                 "moodix_score": round(moodix, 6),
                 "risk_score": round(risk_score, 6),
                 "fee_drag": round(fee_drag, 8),
@@ -1146,6 +1497,7 @@ class Engine:
             },
         }
         self._append_event(event)
+        self._append_step_metrics_artifact(fee_drag=fee_drag, slippage_drag=slippage_drag, turnover_per_day=turnover_per_day)
         if self.state.execution_enabled:
             self._route_farm_intents()
         self._validate_trade_count_invariant()
@@ -1154,9 +1506,9 @@ class Engine:
 
         if self.state.step % self.config.generation_interval_minutes == 0:
             self.tick_generation()
-
-        if self.state.step % self.config.council_interval_minutes == 0:
-            self.tick_council_daily()
+        current_day = self._current_sim_day()
+        if current_day != previous_day and self._last_council_closed_day != previous_day:
+            self.tick_council_daily(previous_day)
 
         self._record_step_advanced(self._clock())
         return event
@@ -1182,26 +1534,56 @@ class Engine:
         self._append_event(event)
         return event
 
-    def tick_council_daily(self) -> list[dict]:
-        moodix = ((self.seed + self.state.step) % 100) / 100.0
-        digest_summary = ""
-        if self.digest_path is not None and self.digest_path.exists():
-            try:
-                digest_payload = json.loads(self.digest_path.read_text(encoding="utf-8"))
-                digest_summary = str(digest_payload.get("summary", ""))[:160]
-                self.rag_store.add_document("digest_runtime", json.dumps(digest_payload), {"source": str(self.digest_path)})
-            except Exception:
-                digest_summary = ""
-        events, _minutes, _decision = self.council.daily_meeting(
+    def tick_council_daily(self, closed_day: str | None = None) -> list[dict]:
+        day = closed_day or self._current_sim_day()
+        if self._last_council_closed_day == day:
+            return []
+
+        metrics = self._day_metrics_payload(day)
+        current_policy = {
+            "risk_aversion_step": 5,
+            "venture_weight": self._farm_weights.get("VENTURE", 0.05),
+            "core_budget": self._farm_daily_budgets.get("CORE_BTC", 4),
+            "adaptive_budget": self._farm_daily_budgets.get("ADAPTIVE", 6),
+            "venture_budget": self._farm_daily_budgets.get("VENTURE", 10),
+        }
+        incidents = {
+            "data_degraded_count": int(metrics.get("data_degraded_count", 0)),
+            "data_stale_count": int(metrics.get("data_stale_count", 0)),
+            "venture_quarantined_count": int(metrics.get("venture_quarantined_count", 0)),
+        }
+        events, minutes_md, minutes_json, _decision = self.council.daily_meeting_lite(
             step=self.state.step,
-            moodix_score=moodix,
-            rag_store=self.rag_store,
-            digest_summary=digest_summary,
+            ts=self._ts(),
+            day=day,
+            metrics=metrics,
+            incidents=incidents,
+            current_policy=current_policy,
+            autopilot=self._council_autopilot,
         )
         for event in events:
-            event["ts"] = self._ts()
-            event["step"] = self.state.step
             self._append_event(event)
+
+        if self._council_autopilot:
+            budget = minutes_json.get("budget_recommendation", {})
+            self._farm_daily_budgets["CORE_BTC"] = min(self._farm_daily_budgets["CORE_BTC"], int(budget.get("CORE_BTC", self._farm_daily_budgets["CORE_BTC"])))
+            self._farm_daily_budgets["ADAPTIVE"] = min(
+                self._farm_daily_budgets["ADAPTIVE"], int(budget.get("ADAPTIVE", self._farm_daily_budgets["ADAPTIVE"]))
+            )
+            self._farm_daily_budgets["VENTURE"] = min(self._farm_daily_budgets["VENTURE"], int(budget.get("VENTURE", self._farm_daily_budgets["VENTURE"])))
+            venture_to = float(minutes_json.get("venture_weight_to", self._farm_weights.get("VENTURE", 0.05)))
+            venture_to = max(0.02, min(0.08, venture_to))
+            self._base_farm_weights = self._normalize_farm_weights(
+                self._base_farm_weights.get("CORE_BTC", 0.80),
+                self._base_farm_weights.get("ADAPTIVE", 0.15),
+                venture_to,
+            )
+            self._apply_runtime_farm_weights(dict(self._base_farm_weights), venture_quarantined=self.state.venture_quarantine_active)
+
+        self.state.council_last_summary = str(minutes_json.get("summary", ""))
+        self.state.council_last_day = day
+        self._write_council_artifacts(day, minutes_md, minutes_json)
+        self._last_council_closed_day = day
         self.state.day += 1
         self.state.orders_today = 0
         self.state.baseline_nav_today = self.state.sim_nav
