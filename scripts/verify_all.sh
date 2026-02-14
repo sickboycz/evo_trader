@@ -9,5 +9,6 @@ make smoke_unity
 make lint_unity
 make smoke_e2e
 make runtime_tests
+make runtime_chaos
 
 echo "verify_all_ok"

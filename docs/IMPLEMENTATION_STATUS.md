@@ -7,6 +7,7 @@ This repository has implemented Prompt 00 through Prompt 16 with deterministic r
 Validation baseline (latest local run):
 - `make verify_all` -> PASS
 - `make check_charters` -> PASS
+- `make runtime_chaos` -> PASS
 
 ## Prompt Completion Matrix
 - Prompt 00: Complete
@@ -37,6 +38,7 @@ Validation baseline (latest local run):
   - Control-plane returns computed status/forecast/checklist/ask responses from live artifacts and ops state.
   - Binance sidecar provides deterministic runtime stream (`/next_bar`) and health endpoint.
   - Runtime process-level tests in `scripts/runtime_tests.py`.
+  - Restart/failure resilience checks in `scripts/runtime_chaos_tests.py`.
 - Prompt 11: Complete
   - Unity skeleton scenes and data source interfaces under `unity_client/Assets/`.
 - Prompt 12: Complete
@@ -66,6 +68,7 @@ make smoke_unity
 make lint_unity
 make smoke_e2e
 make runtime_tests
+make runtime_chaos
 ```
 
 ## Git State Milestones

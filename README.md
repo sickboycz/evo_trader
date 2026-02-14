@@ -32,6 +32,13 @@ Start at: `docs/00_INDEX.md` and `prompts/00_PROMPTS_INDEX.md`.
 make bootstrap
 ```
 
+### Credentials / Runtime Config
+1. Edit `config/runtime.env` with your secrets and endpoints.
+2. Validate config formatting/presence:
+```bash
+make check_config
+```
+
 ### Primary Validation Commands
 ```bash
 make test
@@ -42,6 +49,7 @@ make smoke_unity
 make lint_unity
 make smoke_e2e
 make runtime_tests
+make runtime_chaos
 ```
 
 Or run everything:
@@ -61,6 +69,8 @@ make verify_all
 - Discord integration smoke: `python scripts/discord_smoke.py`
 - IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
 - Binance sidecar runtime stream: `python -m sidecars.binance.app --serve --port 8011 --seed 7`
+- Runtime chaos loop: `python scripts/runtime_chaos_tests.py --cycles 12`
+- Runtime soak loop: `python scripts/verify_soak.py --iterations 15 --cmd "make runtime_tests"`
 
 ## Implementation Status
 See `docs/IMPLEMENTATION_STATUS.md` for prompt-by-prompt completion and verification details.

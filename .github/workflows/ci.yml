@@ -25,6 +25,8 @@ jobs:
         run: make smoke_replay
       - name: Charter Gate
         run: make check_charters
+      - name: Runtime Config Presence (non-strict)
+        run: make check_config
       - name: Calibration
         run: make calibration
       - name: Unity Smoke + Presenter Guard
@@ -35,3 +37,5 @@ jobs:
         run: make smoke_e2e
       - name: Runtime Integration Tests
         run: make runtime_tests
+      - name: Runtime Chaos Tests
+        run: make runtime_chaos

@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters smoke_unity lint_unity calibration smoke_e2e runtime_tests verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config smoke_unity lint_unity calibration smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -24,6 +24,9 @@ smoke_replay: bootstrap
 check_charters: bootstrap
 	$(PY) scripts/check_charters.py
 
+check_config: bootstrap
+	$(PY) scripts/validate_runtime_config.py --env-file config/runtime.env
+
 smoke_unity: bootstrap
 	$(PY) scripts/unity_smoke_render.py
 
@@ -38,6 +41,12 @@ smoke_e2e: bootstrap
 
 runtime_tests: bootstrap
 	./scripts/runtime_tests.sh
+
+runtime_chaos: bootstrap
+	./scripts/runtime_chaos_tests.sh
+
+soak_runtime: bootstrap
+	./scripts/verify_soak.sh
 
 verify_all: bootstrap
 	./scripts/verify_all.sh
