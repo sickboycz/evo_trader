@@ -72,3 +72,11 @@ def turnover(notional_traded: list[float], nav_curve: list[float]) -> float:
     if avg_nav == 0:
         return 0.0
     return sum(abs(n) for n in notional_traded) / avg_nav
+
+
+def farm_turnover_per_day(turnover_notional_total: float, days: int) -> float:
+    return float(turnover_notional_total) / max(1, int(days))
+
+
+def trades_per_day(trades_today: int) -> int:
+    return max(0, int(trades_today))

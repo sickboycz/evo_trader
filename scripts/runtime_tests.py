@@ -6,6 +6,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from engine_py.core.simcore import Engine
 from sidecars.binance.config import from_env
 
 
@@ -105,6 +106,32 @@ def main() -> int:
         assert bar1["symbol"] == expected_symbol
         assert bar1["ts"] != bar2["ts"]
         assert bar1["close"] != bar2["close"]
+
+        anti_scalp = Engine(
+            seed=97,
+            mode="paper",
+            market_data_gate_enabled=False,
+            farm_flip_policy=True,
+            farm_hysteresis_delta=0.0,
+            farm_confirm_steps=1,
+        )
+        anti_scalp.run_steps(24 * 60)
+        day1_fills = [
+            evt
+            for evt in anti_scalp.state.events
+            if evt.get("type") == "FARM_FILL" and str(evt.get("ts", "")).startswith("2026-01-01")
+        ]
+        day1_budget = sum(max(0, int(farm.daily_trade_budget)) for farm in anti_scalp.state.farms)
+        assert len(day1_fills) <= day1_budget
+
+        day1_ticks = [
+            evt
+            for evt in anti_scalp.state.events
+            if evt.get("type") == "tick.close" and str(evt.get("ts", "")).startswith("2026-01-01")
+        ]
+        assert day1_ticks
+        turnover_values = [float(evt.get("payload", {}).get("turnover_per_day", 0.0)) for evt in day1_ticks]
+        assert max(turnover_values) >= 0.0
 
     finally:
         control_plane.terminate()

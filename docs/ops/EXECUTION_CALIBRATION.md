@@ -17,6 +17,13 @@ Tune local-paper realism knobs for stability and plausibility, not peak return.
 - `LIMIT_TTL_STEPS`
 - `LIMIT_OFFSET_BPS`
 - `EXEC_MODE_DEFAULT`
+- `HYSTERESIS_DELTA`
+- `CONFIRM_STEPS`
+- `COOLDOWN_MIN`
+- `CORE_TRADES_PER_DAY`, `ADAPTIVE_TRADES_PER_DAY`, `VENTURE_TRADES_PER_DAY`
+- `CORE_MIN_HOLD_MIN`, `ADAPTIVE_MIN_HOLD_MIN`, `VENTURE_MIN_HOLD_MIN`
+- `CORE_BTC_WEIGHT`, `ADAPTIVE_WEIGHT`, `VENTURE_WEIGHT`, `VENTURE_CAP`
+- `VENTURE_MAX_DD`, `VENTURE_VOL_CAP`, `VENTURE_QUARANTINE_GENS`, `VENTURE_QUARANTINE_WEIGHT`
 
 ## Command
 ```bash
@@ -41,6 +48,10 @@ python -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_ca
 
 ## Operator Guidance
 1. Keep recommendations within reported safe ranges.
-2. Apply changes to `config/runtime.env`.
-3. Run `make runtime_tests` and `make runtime_chaos`.
-4. Keep broker execution disabled in this cycle.
+2. Keep farms-only gate defaults conservative to preserve stable trade count:
+   - hysteresis + confirm must block noisy flips
+   - min-hold + cooldown must exceed 1-minute churn
+   - daily farm budgets must cap worst-case turnover
+3. Apply changes to `config/runtime.env`.
+4. Run `make runtime_tests` and `make runtime_chaos`.
+5. Keep broker execution disabled in this cycle.

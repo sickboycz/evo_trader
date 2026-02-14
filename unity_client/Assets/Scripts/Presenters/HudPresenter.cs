@@ -101,5 +101,51 @@ namespace EvoCivTrader.Presenters
         {
             return "Turnover: " + tradesPerDay.ToString("N2", CultureInfo.InvariantCulture) + " trades/day";
         }
+
+        public static string FormatTradesToday(int tradesToday)
+        {
+            return "Trades today: " + tradesToday.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatFarmBudgets(int coreRemaining, int adaptiveRemaining, int ventureRemaining)
+        {
+            return "Budgets CORE/ADAPT/VENT: "
+                + coreRemaining.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + adaptiveRemaining.ToString(CultureInfo.InvariantCulture)
+                + "/"
+                + ventureRemaining.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatVentureQuarantineBadge(bool active)
+        {
+            return active ? "Venture: QUARANTINED" : "Venture: normal";
+        }
+
+        public static string FormatFarmInspector(
+            string farmName,
+            float nav,
+            float exposure,
+            int tradesToday,
+            int budgetRemaining,
+            string nextAllowedTradeTime,
+            string lastGateReason)
+        {
+            string safeNextTrade = string.IsNullOrWhiteSpace(nextAllowedTradeTime) ? "n/a" : nextAllowedTradeTime;
+            string safeReason = string.IsNullOrWhiteSpace(lastGateReason) ? "n/a" : lastGateReason;
+            return farmName
+                + " | NAV "
+                + nav.ToString("N2", CultureInfo.InvariantCulture)
+                + " | Exp "
+                + exposure.ToString("N3", CultureInfo.InvariantCulture)
+                + " | Trades "
+                + tradesToday.ToString(CultureInfo.InvariantCulture)
+                + " | Budget "
+                + budgetRemaining.ToString(CultureInfo.InvariantCulture)
+                + " | Next "
+                + safeNextTrade
+                + " | Gate "
+                + safeReason;
+        }
     }
 }

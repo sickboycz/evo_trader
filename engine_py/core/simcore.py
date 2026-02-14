@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import time
@@ -15,6 +16,16 @@ from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
 from engine_py.execution.fill_models import ExecutionConfig, MarketBar, OrderIntent
 from engine_py.execution.router import ExecutionRouter, make_limit_intent
+from engine_py.farms.gates import (
+    REASON_BUDGET_EXHAUSTED,
+    REASON_COOLDOWN_ACTIVE,
+    REASON_DATA_DEGRADED_CLAMP,
+    REASON_EXEC_FROZEN,
+    REASON_MIN_HOLD_ACTIVE,
+    REASON_OK,
+    FarmGateConfig,
+    apply_trade_gates,
+)
 from engine_py.feed_quality import (
     FEED_QUALITY_DEGRADED,
     FEED_QUALITY_DOWN,
@@ -25,6 +36,8 @@ from engine_py.feed_quality import (
     worse_feed_quality,
 )
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
+
+logger = logging.getLogger(__name__)
 
 
 class DeterministicIdGen:
@@ -79,6 +92,11 @@ class Engine:
         status_seq_hard_stall_s: float | None = None,
         stall_s: float | None = None,
         ops_event_log_path: Path | None = None,
+        farm_flip_policy: bool = False,
+        farm_hysteresis_delta: float | None = None,
+        farm_confirm_steps: int | None = None,
+        cooldown_min: int | None = None,
+        venture_vol_cap: float | None = None,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
@@ -139,6 +157,21 @@ class Engine:
             else float(status_seq_hard_stall_s)
         )
         self._stall_s = float(os.environ.get("STALL_S", "30")) if stall_s is None else float(stall_s)
+        self._farm_flip_policy = bool(farm_flip_policy)
+        self._farm_hysteresis_delta = (
+            float(os.environ.get("HYSTERESIS_DELTA", "0.25"))
+            if farm_hysteresis_delta is None
+            else float(farm_hysteresis_delta)
+        )
+        self._farm_confirm_steps = int(os.environ.get("CONFIRM_STEPS", "5")) if farm_confirm_steps is None else int(farm_confirm_steps)
+        self._cooldown_min = int(os.environ.get("COOLDOWN_MIN", "10")) if cooldown_min is None else int(cooldown_min)
+        self._venture_cap = float(os.environ.get("VENTURE_CAP", "0.08"))
+        self._venture_max_dd = float(os.environ.get("VENTURE_MAX_DD", "0.10"))
+        self._venture_vol_cap = (
+            float(os.environ.get("VENTURE_VOL_CAP", "0.03")) if venture_vol_cap is None else float(venture_vol_cap)
+        )
+        self._venture_quarantine_gens = int(os.environ.get("VENTURE_QUARANTINE_GENS", "24"))
+        self._venture_quarantine_weight = float(os.environ.get("VENTURE_QUARANTINE_WEIGHT", "0.02"))
         self._ops_event_log_path = ops_event_log_path or Path(
             os.environ.get("OPS_EVENT_LOG_PATH", "outputs/ops/control_plane_events.ndjson")
         )
@@ -151,16 +184,30 @@ class Engine:
         self._trading_symbol = trading_symbol
         self._stable_quotes = stable_quotes
 
+        core_weight = float(os.environ.get("CORE_BTC_WEIGHT", "0.80"))
+        adaptive_weight = float(os.environ.get("ADAPTIVE_WEIGHT", "0.15"))
+        venture_weight = float(os.environ.get("VENTURE_WEIGHT", "0.05"))
+        self._base_farm_weights = self._normalize_farm_weights(core_weight, adaptive_weight, venture_weight)
+        self._farm_weights = dict(self._base_farm_weights)
+
+        self._farm_daily_budgets = {
+            "CORE_BTC": int(os.environ.get("CORE_TRADES_PER_DAY", "4")),
+            "ADAPTIVE": int(os.environ.get("ADAPTIVE_TRADES_PER_DAY", "6")),
+            "VENTURE": int(os.environ.get("VENTURE_TRADES_PER_DAY", "10")),
+        }
+        self._farm_min_hold_min = {
+            "CORE_BTC": int(os.environ.get("CORE_MIN_HOLD_MIN", "60")),
+            "ADAPTIVE": int(os.environ.get("ADAPTIVE_MIN_HOLD_MIN", "30")),
+            "VENTURE": int(os.environ.get("VENTURE_MIN_HOLD_MIN", "15")),
+        }
+
         family = Family(id=self.idgen.next("family"), name="Core Family")
         state_node = StateNode(id=self.idgen.next("state"), name="Core State", family_id=family.id)
-        farm = Farm(
-            id=self.idgen.next("farm"),
-            name="BTC Farm",
-            state_id=state_node.id,
-            farm_type="core",
-            eth_unlocked=True,
-            holding=Holding(symbol=self._trading_symbol, qty=0.0, avg_price=0.0),
-        )
+        farms = [
+            self._new_farm(state_node.id, "CORE_BTC", "Core BTC Farm", self._farm_weights["CORE_BTC"]),
+            self._new_farm(state_node.id, "ADAPTIVE", "Adaptive Farm", self._farm_weights["ADAPTIVE"]),
+            self._new_farm(state_node.id, "VENTURE", "Venture Farm", self._farm_weights["VENTURE"]),
+        ]
         settlement = Settlement(
             village_id=self.idgen.next("village"),
             town_id=self.idgen.next("town"),
@@ -173,7 +220,7 @@ class Engine:
             seed=seed,
             families=[family],
             states=[state_node],
-            farms=[farm],
+            farms=farms,
             settlement=settlement,
             jobs=JobsOutput(quant_output=0.5, risk_output=0.5, ops_output=0.5),
             venue_mode=os.environ.get("VENUE_MODE", "market_data_only").strip(),
@@ -198,6 +245,14 @@ class Engine:
             self.state.frozen_reason = "DATA_STALE"
             self.state.execution_enabled = False
             self.state.binance_feed_quality_state = FEED_QUALITY_STALE
+        if not self._market_data_gate_enabled:
+            self.state.binance_feed_quality_state = FEED_QUALITY_HEALTHY
+        self.state.last_budget_reset_day = self._current_sim_day()
+        self._farm_fill_events_total = 0
+        venture = next((farm for farm in self.state.farms if farm.farm_type == "VENTURE"), None)
+        self._venture_nav_peak = float(venture.nav) if venture is not None else 0.0
+        self._venture_last_nav = float(venture.nav) if venture is not None else 0.0
+        self._venture_returns: list[float] = []
 
         self._append_event(
             {
@@ -226,12 +281,77 @@ class Engine:
                     "live_trading_enabled": self.state.live_trading_enabled,
                     "trading_symbol": self._trading_symbol,
                     "stablecoin_quotes": list(self._stable_quotes),
+                    "farm_weights": dict(self._farm_weights),
+                    "farm_daily_budgets": dict(self._farm_daily_budgets),
+                    "farm_confirm_steps": self._farm_confirm_steps,
+                    "farm_hysteresis_delta": self._farm_hysteresis_delta,
                 },
             }
         )
 
     def _default_rag_root(self, run_id: str) -> Path:
         return Path("outputs") / "rag" / run_id
+
+    def _normalize_farm_weights(self, core_weight: float, adaptive_weight: float, venture_weight: float) -> dict[str, float]:
+        core = max(0.0, core_weight)
+        adaptive = max(0.0, adaptive_weight)
+        venture = max(0.0, venture_weight)
+        total = core + adaptive + venture
+        if total <= 0:
+            core, adaptive, venture = 0.80, 0.15, 0.05
+            total = 1.0
+        core /= total
+        adaptive /= total
+        venture /= total
+        if venture > self._venture_cap:
+            venture = self._venture_cap
+            remainder = max(0.0, 1.0 - venture)
+            ca = core + adaptive
+            if ca <= 0:
+                core, adaptive = remainder, 0.0
+            else:
+                core = remainder * (core / ca)
+                adaptive = remainder * (adaptive / ca)
+        total2 = core + adaptive + venture
+        if total2 <= 0:
+            return {"CORE_BTC": 1.0, "ADAPTIVE": 0.0, "VENTURE": 0.0}
+        return {
+            "CORE_BTC": core / total2,
+            "ADAPTIVE": adaptive / total2,
+            "VENTURE": venture / total2,
+        }
+
+    def _new_farm(self, state_id: str, farm_type: str, name: str, weight: float) -> Farm:
+        budget = max(0, self._farm_daily_budgets.get(farm_type, 0))
+        min_hold = max(0, self._farm_min_hold_min.get(farm_type, 0))
+        farm_id = self.idgen.next(f"farm_{farm_type.lower()}")
+        return Farm(
+            id=farm_id,
+            name=name,
+            state_id=state_id,
+            farm_type=farm_type,
+            eth_unlocked=True,
+            holding=Holding(symbol=self._trading_symbol, qty=0.0, avg_price=0.0),
+            nav=100_000.0 * max(0.0, weight),
+            exposure=0.0,
+            trades_today=0,
+            daily_trade_budget=budget,
+            budget_remaining=budget,
+            min_hold_min=min_hold,
+            cooldown_min=max(self._cooldown_min, min_hold),
+            weight_target=max(0.0, weight),
+            weight_current=max(0.0, weight),
+        )
+
+    def _apply_runtime_farm_weights(self, weights: dict[str, float], *, venture_quarantined: bool) -> None:
+        self._farm_weights = dict(weights)
+        for farm in self.state.farms:
+            weight = max(0.0, float(weights.get(farm.farm_type, 0.0)))
+            farm.weight_target = weight
+            farm.quarantined = bool(venture_quarantined and farm.farm_type == "VENTURE")
+
+    def _current_sim_day(self) -> str:
+        return self._ts()[:10]
 
     def _ts(self) -> str:
         ts = self._t0 + timedelta(minutes=self.state.step * self.config.sim_tick_minutes)
@@ -509,14 +629,24 @@ class Engine:
             if self._market_data_gate_enabled and self.state.frozen_reason == "DATA_STALE":
                 self._set_execution_frozen(None)
 
-    def _emit_fill_event(self, fill, reason: str) -> None:
+    def _emit_fill_event(self, farm: Farm, fill, reason: str) -> None:
+        farm.last_fill_ts = self._ts()
+        farm.next_allowed_trade_ts = (
+            datetime.fromisoformat(self._ts().replace("Z", "+00:00")) + timedelta(minutes=max(farm.min_hold_min, farm.cooldown_min))
+        ).isoformat().replace("+00:00", "Z")
+        farm.exposure = (farm.holding.qty * fill.fill_price) / max(self.state.sim_nav, 1.0)
+        farm.nav = max(0.0, farm.nav - fill.fee_paid - fill.slippage_paid)
+        self._farm_fill_events_total += 1
+
         self._append_event(
             {
                 "type": "FARM_FILL",
                 "ts": self._ts(),
                 "step": self.state.step,
                 "payload": {
-                    "symbol": self.state.farms[0].holding.symbol,
+                    "farm_id": farm.id,
+                    "farm_type": farm.farm_type,
+                    "symbol": farm.holding.symbol,
                     "side": "BUY" if fill.filled_qty > 0 else "SELL",
                     "qty": abs(fill.filled_qty),
                     "fill_price": round(fill.fill_price, 6),
@@ -542,7 +672,9 @@ class Engine:
                     "ts": self._ts(),
                     "step": self.state.step,
                     "payload": {
-                        "symbol": self.state.farms[0].holding.symbol,
+                        "farm_id": farm.id,
+                        "farm_type": farm.farm_type,
+                        "symbol": farm.holding.symbol,
                         "position_before": round(before, 8),
                         "position_after": round(after, 8),
                     },
@@ -555,7 +687,9 @@ class Engine:
                     "ts": self._ts(),
                     "step": self.state.step,
                     "payload": {
-                        "symbol": self.state.farms[0].holding.symbol,
+                        "farm_id": farm.id,
+                        "farm_type": farm.farm_type,
+                        "symbol": farm.holding.symbol,
                         "position_before": round(before, 8),
                         "position_after": round(after, 8),
                     },
@@ -570,8 +704,8 @@ class Engine:
                 "payload": {
                     "accepted": True,
                     "reason": reason,
-                    "farm_id": self.state.farms[0].id,
-                    "symbol": self.state.farms[0].holding.symbol,
+                    "farm_id": farm.id,
+                    "symbol": farm.holding.symbol,
                     "fill_price": round(fill.fill_price, 6),
                     "filled_qty": fill.filled_qty,
                     "notional": round(fill.notional, 6),
@@ -579,7 +713,318 @@ class Engine:
                 },
             }
         )
+        self._append_event(
+            {
+                "type": "FARM_POSITION_UPDATE",
+                "ts": self._ts(),
+                "step": self.state.step,
+                "payload": {
+                    "farm_id": farm.id,
+                    "farm_type": farm.farm_type,
+                    "qty": round(farm.holding.qty, 8),
+                    "avg_price": round(farm.holding.avg_price, 6),
+                    "exposure": round(farm.exposure, 8),
+                    "trades_today": farm.trades_today,
+                    "budget_remaining": farm.budget_remaining,
+                },
+            }
+        )
+        day_key = self._current_sim_day()
+        if farm.budget_remaining == 0 and farm.budget_exhausted_event_day != day_key:
+            self._append_event(
+                {
+                    "type": "FARM_BUDGET_EXHAUSTED",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {"farm_id": farm.id, "farm_type": farm.farm_type, "day": day_key},
+                }
+            )
+            farm.budget_exhausted_event_day = day_key
         self._last_fill_step = self.state.step
+
+    def _farm_by_type(self, farm_type: str) -> Farm:
+        for farm in self.state.farms:
+            if farm.farm_type == farm_type:
+                return farm
+        raise KeyError(f"unknown farm_type={farm_type}")
+
+    def _sync_trade_counters(self) -> None:
+        self.state.trades_today = sum(int(farm.trades_today) for farm in self.state.farms)
+
+    def _reset_daily_trade_budgets_if_needed(self) -> None:
+        day_key = self._current_sim_day()
+        if self.state.last_budget_reset_day is None:
+            self.state.last_budget_reset_day = day_key
+            return
+        if day_key == self.state.last_budget_reset_day:
+            return
+
+        for farm in self.state.farms:
+            farm.trades_today = 0
+            farm.budget_remaining = max(0, int(farm.daily_trade_budget))
+            farm.budget_exhausted_event_day = None
+            self._append_event(
+                {
+                    "type": "FARM_BUDGET_RESET",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "farm_id": farm.id,
+                        "farm_type": farm.farm_type,
+                        "day": day_key,
+                        "daily_budget": farm.daily_trade_budget,
+                    },
+                }
+            )
+
+        self.state.trades_today = 0
+        self.state.last_budget_reset_day = day_key
+
+    def _effective_budget_remaining(self, farm: Farm) -> int:
+        remaining = max(0, int(farm.budget_remaining))
+        if self.state.binance_feed_quality_state != FEED_QUALITY_DEGRADED:
+            return remaining
+        degraded_cap = max(0, int(int(farm.daily_trade_budget) * max(0.0, self._degraded_trade_budget_factor)))
+        degraded_remaining = max(0, degraded_cap - int(farm.trades_today))
+        return min(remaining, degraded_remaining)
+
+    def _base_target_exposure(self, farm: Farm, momentum: float) -> float:
+        if self._farm_flip_policy:
+            desired_sign = 1.0 if self.state.step % 2 == 0 else -1.0
+        else:
+            if abs(momentum) < max(0.0, self._strategy_hysteresis):
+                return farm.exposure
+            desired_sign = 1.0 if momentum > 0.0 else -1.0
+
+        magnitude_by_farm = {
+            "CORE_BTC": min(0.40, max(0.05, farm.weight_target)),
+            "ADAPTIVE": min(0.35, max(0.05, farm.weight_target + 0.05)),
+            "VENTURE": min(0.30, max(0.03, farm.weight_target + 0.05)),
+        }
+        magnitude = magnitude_by_farm.get(farm.farm_type, 0.10)
+        return desired_sign * magnitude
+
+    def _emit_gate_block_event(self, farm: Farm, reason: str, target_exposure: float) -> None:
+        if reason not in {REASON_MIN_HOLD_ACTIVE, REASON_COOLDOWN_ACTIVE, REASON_EXEC_FROZEN, REASON_DATA_DEGRADED_CLAMP}:
+            return
+        self._append_event(
+            {
+                "type": "FARM_GATE_BLOCKED",
+                "ts": self._ts(),
+                "step": self.state.step,
+                "payload": {
+                    "farm_id": farm.id,
+                    "farm_type": farm.farm_type,
+                    "reason": reason,
+                    "target_exposure": round(target_exposure, 8),
+                    "current_exposure": round(farm.exposure, 8),
+                },
+            }
+        )
+
+    def _route_farm_intents(self) -> None:
+        if not self.state.execution_enabled:
+            return
+        if self._last_bar is None:
+            return
+        if not self._farm_flip_policy and self.state.step % 2 != 0:
+            return
+
+        decision_bar = self._last_bar
+        momentum = (decision_bar.close - decision_bar.open) / max(decision_bar.open, 1e-6)
+        gate_config = FarmGateConfig(
+            hysteresis_delta=self._farm_hysteresis_delta,
+            confirm_steps=self._farm_confirm_steps,
+            cooldown_min=self._cooldown_min,
+            feed_quality_state=self.state.binance_feed_quality_state,
+            execution_frozen=self.state.execution_frozen,
+            degraded_exposure_cap=self._degraded_exposure_cap,
+        )
+        day_key = self._current_sim_day()
+
+        for farm in self.state.farms:
+            target_exposure = self._base_target_exposure(farm, momentum)
+
+            original_budget_remaining = farm.budget_remaining
+            farm.budget_remaining = self._effective_budget_remaining(farm)
+            prev_reason = farm.last_gate_reason
+            gated_target, reason_code = apply_trade_gates(
+                farm_state=farm,
+                target_exposure=target_exposure,
+                sim_ts=self._ts(),
+                step_index=self.state.step,
+                config=gate_config,
+            )
+            farm.budget_remaining = original_budget_remaining
+
+            if reason_code != REASON_OK:
+                if reason_code == REASON_BUDGET_EXHAUSTED and farm.budget_exhausted_event_day != day_key:
+                    self._append_event(
+                        {
+                            "type": "FARM_BUDGET_EXHAUSTED",
+                            "ts": self._ts(),
+                            "step": self.state.step,
+                            "payload": {"farm_id": farm.id, "farm_type": farm.farm_type, "day": day_key},
+                        }
+                    )
+                    farm.budget_exhausted_event_day = day_key
+                if reason_code != prev_reason:
+                    self._emit_gate_block_event(farm, reason_code, target_exposure)
+                continue
+
+            delta_exposure = gated_target - farm.exposure
+            if abs(delta_exposure) <= 1e-10:
+                continue
+
+            decision_price = max(decision_bar.close, 1e-6)
+            qty = abs(delta_exposure) * max(self.state.sim_nav, 1.0) / decision_price
+            if self.state.binance_feed_quality_state == FEED_QUALITY_DEGRADED:
+                qty *= min(1.0, max(0.0, self._degraded_trade_budget_factor))
+            if qty <= 1e-10:
+                if REASON_DATA_DEGRADED_CLAMP != prev_reason:
+                    self._emit_gate_block_event(farm, REASON_DATA_DEGRADED_CLAMP, target_exposure)
+                farm.last_gate_reason = REASON_DATA_DEGRADED_CLAMP
+                continue
+
+            side = "BUY" if delta_exposure > 0.0 else "SELL"
+            intent = OrderIntent(
+                farm_id=farm.id,
+                symbol=self._trading_symbol,
+                side=side,
+                qty=qty,
+                submitted_step=self.state.step,
+                submitted_ts=self._ts(),
+                order_type=self.router.config.exec_mode_default,
+            )
+            if not intent.farm_id:
+                raise AssertionError("all order intents must be farm-tagged")
+            intent = make_limit_intent(intent, decision_bar, self.router.config)
+            decision = self.router.submit(self.state, intent, decision_bar=decision_bar)
+            self._append_event(
+                {
+                    "type": "FARM_TRADE_OPEN",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "status": "accepted" if decision.accepted else "rejected",
+                        "reason": decision.reason,
+                        "farm_id": farm.id,
+                        "farm_type": farm.farm_type,
+                        "symbol": intent.symbol,
+                        "side": intent.side,
+                        "qty": intent.qty,
+                        "order_type": intent.order_type,
+                        "limit_price": round(intent.limit_price, 6) if intent.limit_price is not None else None,
+                        "target_exposure": round(gated_target, 8),
+                        "current_exposure": round(farm.exposure, 8),
+                    },
+                }
+            )
+
+    def _update_farm_nav_and_exposure(self, bar: MarketBar) -> None:
+        nav_mark_delta = 0.0
+        for farm in self.state.farms:
+            delta = (bar.close - bar.open) * farm.holding.qty
+            farm.nav = max(0.0, farm.nav + delta)
+            nav_mark_delta += delta
+        self.state.sim_nav += nav_mark_delta
+
+        denominator = max(self.state.sim_nav, 1.0)
+        for farm in self.state.farms:
+            farm.exposure = (farm.holding.qty * bar.close) / denominator
+            farm.weight_current = max(0.0, farm.nav) / denominator
+
+    @staticmethod
+    def _std(values: list[float]) -> float:
+        if len(values) < 2:
+            return 0.0
+        mean = sum(values) / len(values)
+        variance = sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+        return max(0.0, variance) ** 0.5
+
+    def _check_venture_quarantine(self) -> None:
+        venture = self._farm_by_type("VENTURE")
+        nav = max(0.0, float(venture.nav))
+        self._venture_nav_peak = max(self._venture_nav_peak, nav)
+        if self._venture_last_nav > 0.0:
+            ret = (nav - self._venture_last_nav) / self._venture_last_nav
+            self._venture_returns.append(ret)
+            if len(self._venture_returns) > 240:
+                self._venture_returns = self._venture_returns[-240:]
+        self._venture_last_nav = max(nav, 1e-9)
+
+        peak = max(self._venture_nav_peak, 1e-9)
+        drawdown = (peak - nav) / peak
+        volatility = self._std(self._venture_returns)
+        if self.state.venture_quarantine_active:
+            return
+        if drawdown < self._venture_max_dd and volatility < self._venture_vol_cap:
+            return
+
+        venture_weight = min(
+            self._venture_cap,
+            self._base_farm_weights.get("VENTURE", 0.0),
+            max(0.0, self._venture_quarantine_weight),
+        )
+        remainder = max(0.0, 1.0 - venture_weight)
+        core_base = self._base_farm_weights.get("CORE_BTC", 0.0)
+        adaptive_base = self._base_farm_weights.get("ADAPTIVE", 0.0)
+        ca_total = core_base + adaptive_base
+        if ca_total <= 0.0:
+            core_weight = remainder
+            adaptive_weight = 0.0
+        else:
+            core_weight = remainder * (core_base / ca_total)
+            adaptive_weight = remainder * (adaptive_base / ca_total)
+        self._apply_runtime_farm_weights(
+            {
+                "CORE_BTC": core_weight,
+                "ADAPTIVE": adaptive_weight,
+                "VENTURE": venture_weight,
+            },
+            venture_quarantined=True,
+        )
+        self.state.venture_quarantine_active = True
+        self.state.venture_quarantine_generations_remaining = max(1, self._venture_quarantine_gens)
+        self._emit_incident(
+            "VENTURE_QUARANTINED",
+            {
+                "drawdown": round(drawdown, 8),
+                "volatility": round(volatility, 8),
+                "max_drawdown_threshold": self._venture_max_dd,
+                "volatility_threshold": self._venture_vol_cap,
+                "quarantine_generations": self.state.venture_quarantine_generations_remaining,
+                "venture_weight": venture_weight,
+            },
+        )
+
+    def _advance_quarantine_generation(self) -> None:
+        if not self.state.venture_quarantine_active:
+            return
+        remaining = max(0, int(self.state.venture_quarantine_generations_remaining) - 1)
+        self.state.venture_quarantine_generations_remaining = remaining
+        if remaining > 0:
+            return
+        self.state.venture_quarantine_active = False
+        self._apply_runtime_farm_weights(dict(self._base_farm_weights), venture_quarantined=False)
+        self._emit_incident(
+            "VENTURE_UNQUARANTINED",
+            {
+                "restored_weights": dict(self._farm_weights),
+                "generation_step": self.state.step,
+            },
+        )
+
+    def _validate_trade_count_invariant(self) -> None:
+        if self.state.trades_total != self._farm_fill_events_total:
+            raise AssertionError(
+                f"trade_count_mismatch trades_total={self.state.trades_total} fill_events={self._farm_fill_events_total}"
+            )
+        expected_today = sum(int(farm.trades_today) for farm in self.state.farms)
+        if self.state.trades_today != expected_today:
+            raise AssertionError(
+                f"trade_count_mismatch_today trades_today={self.state.trades_today} farm_sum={expected_today}"
+            )
 
     def _record_step_advanced(self, now_wall_ts: float) -> None:
         self.state.last_sim_step_advanced_wall_ts = now_wall_ts if self._market_data_gate_enabled else float(self.state.step)
@@ -599,23 +1044,6 @@ class Engine:
             "last_sim_bar_close_ts": self.state.last_sim_bar_close_ts,
             "binance_restart_count": self.state.binance_restart_count,
         }
-
-    def _degraded_trade_qty(self, base_qty: float) -> float:
-        if self.state.binance_feed_quality_state != FEED_QUALITY_DEGRADED:
-            return base_qty
-        factor = min(1.0, max(0.0, self._degraded_trade_budget_factor))
-        return max(0.0, base_qty * factor)
-
-    def _cap_qty_for_exposure(self, desired_sign: int, current_qty: float, decision_price: float, desired_qty: float) -> float:
-        if self.state.binance_feed_quality_state != FEED_QUALITY_DEGRADED:
-            return desired_qty
-        if decision_price <= 0:
-            return 0.0
-        max_abs_qty = max(0.0, (self.state.sim_nav * max(0.0, self._degraded_exposure_cap)) / decision_price)
-        target_qty = current_qty + (desired_sign * desired_qty)
-        capped_target = max(-max_abs_qty, min(max_abs_qty, target_qty))
-        capped_qty = abs(capped_target - current_qty)
-        return max(0.0, capped_qty)
 
     def tick_sim(self) -> dict:
         if self.state.paused:
@@ -658,24 +1086,33 @@ class Engine:
 
         self.state.execution_enabled = not self.state.execution_frozen
         self.state.step += 1
+        self._reset_daily_trade_budgets_if_needed()
         bar = self._generate_bar()
 
         if self.state.execution_enabled:
             for decision in self.router.on_bar(self.state, bar):
                 if decision.accepted and decision.fill is not None:
-                    self._emit_fill_event(decision.fill, decision.reason)
+                    farm = self.state.get_farm(decision.farm_id) if decision.farm_id else None
+                    if farm is not None:
+                        self._emit_fill_event(farm, decision.fill, decision.reason)
                 elif not decision.accepted:
+                    payload: dict[str, Any] = {"reason": decision.reason, "status": "cancelled"}
+                    if decision.farm_id:
+                        farm = self.state.get_farm(decision.farm_id)
+                        payload["farm_id"] = farm.id
+                        payload["farm_type"] = farm.farm_type
                     self._append_event(
                         {
                             "type": "FARM_TRADE_CLOSE",
                             "ts": self._ts(),
                             "step": self.state.step,
-                            "payload": {"reason": decision.reason, "status": "cancelled"},
+                            "payload": payload,
                         }
                     )
 
-        nav_mark_delta = (bar.close - bar.open) * self.state.farms[0].holding.qty
-        self.state.sim_nav += nav_mark_delta
+        self._update_farm_nav_and_exposure(bar)
+        self._sync_trade_counters()
+        self._check_venture_quarantine()
         self.state.food_reserve += 1.5
 
         moodix = ((self.seed + self.state.step) % 100) / 100.0
@@ -683,6 +1120,11 @@ class Engine:
         fee_drag = self.state.total_fees_paid / max(self.state.sim_nav, 1.0)
         slippage_drag = self.state.total_slippage_paid / max(self.state.sim_nav, 1.0)
         turnover_per_day = self.state.turnover_notional_total / max(1, self.state.day + 1)
+        farm_budgets = {farm.farm_type: int(farm.budget_remaining) for farm in self.state.farms}
+        farm_trades_today = {farm.farm_type: int(farm.trades_today) for farm in self.state.farms}
+        per_farm_turnover_per_day = {
+            farm.farm_type: round(farm.turnover_notional_total / max(1, self.state.day + 1), 6) for farm in self.state.farms
+        }
 
         event = {
             "type": "tick.close",
@@ -697,77 +1139,16 @@ class Engine:
                 "slippage_drag": round(slippage_drag, 8),
                 "turnover_per_day": round(turnover_per_day, 6),
                 "trades_today": self.state.trades_today,
+                "farm_budgets_remaining": farm_budgets,
+                "farm_trades_today": farm_trades_today,
+                "farm_turnover_per_day": per_farm_turnover_per_day,
+                "venture_quarantine_active": self.state.venture_quarantine_active,
             },
         }
         self._append_event(event)
-
-        if self.state.execution_enabled and self._last_bar is not None and self.state.step % 2 == 0:
-            momentum = (self._last_bar.close - self._last_bar.open) / max(self._last_bar.open, 1e-6)
-            if abs(momentum) >= self._strategy_hysteresis:
-                desired_sign = 1 if momentum > 0 else -1
-                current_qty = self.state.farms[0].holding.qty
-                current_sign = 0 if abs(current_qty) < 1e-12 else (1 if current_qty > 0 else -1)
-
-                if (
-                    current_sign != 0
-                    and desired_sign != current_sign
-                    and self._last_fill_step >= 0
-                    and (self.state.step - self._last_fill_step) < self._strategy_min_hold_steps
-                ):
-                    self._append_event(
-                        {
-                            "type": "FARM_TRADE_OPEN",
-                            "ts": self._ts(),
-                            "step": self.state.step,
-                            "payload": {"status": "rejected", "reason": "min_hold_hysteresis"},
-                        }
-                    )
-                else:
-                    base_qty = 0.01
-                    trade_budget_qty = self._degraded_trade_qty(base_qty)
-                    capped_qty = self._cap_qty_for_exposure(
-                        desired_sign=desired_sign,
-                        current_qty=current_qty,
-                        decision_price=max(self._last_bar.close, 1e-6),
-                        desired_qty=trade_budget_qty,
-                    )
-                    if capped_qty <= 1e-10:
-                        self._append_event(
-                            {
-                                "type": "FARM_TRADE_OPEN",
-                                "ts": self._ts(),
-                                "step": self.state.step,
-                                "payload": {"status": "rejected", "reason": "degraded_exposure_cap"},
-                            }
-                        )
-                    else:
-                        intent = OrderIntent(
-                            farm_id=self.state.farms[0].id,
-                            symbol=self._trading_symbol,
-                            side="BUY" if desired_sign > 0 else "SELL",
-                            qty=capped_qty,
-                            submitted_step=self.state.step,
-                            submitted_ts=self._ts(),
-                            order_type=self.router.config.exec_mode_default,
-                        )
-                        intent = make_limit_intent(intent, self._last_bar, self.router.config)
-                        decision = self.router.submit(self.state, intent, decision_bar=self._last_bar)
-                        self._append_event(
-                            {
-                                "type": "FARM_TRADE_OPEN",
-                                "ts": self._ts(),
-                                "step": self.state.step,
-                                "payload": {
-                                    "status": "accepted" if decision.accepted else "rejected",
-                                    "reason": decision.reason,
-                                    "symbol": intent.symbol,
-                                    "side": intent.side,
-                                    "qty": intent.qty,
-                                    "order_type": intent.order_type,
-                                    "limit_price": round(intent.limit_price, 6) if intent.limit_price is not None else None,
-                                },
-                            }
-                        )
+        if self.state.execution_enabled:
+            self._route_farm_intents()
+        self._validate_trade_count_invariant()
 
         self._last_bar = bar
 
@@ -784,6 +1165,7 @@ class Engine:
         self.state.jobs.quant_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
         self.state.jobs.risk_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
         self.state.jobs.ops_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
+        self._advance_quarantine_generation()
 
         event = {
             "type": "GENERATION_TICK",
@@ -793,6 +1175,8 @@ class Engine:
                 "quant_output": self.state.jobs.quant_output,
                 "risk_output": self.state.jobs.risk_output,
                 "ops_output": self.state.jobs.ops_output,
+                "venture_quarantine_active": self.state.venture_quarantine_active,
+                "venture_quarantine_generations_remaining": self.state.venture_quarantine_generations_remaining,
             },
         }
         self._append_event(event)
@@ -820,7 +1204,6 @@ class Engine:
             self._append_event(event)
         self.state.day += 1
         self.state.orders_today = 0
-        self.state.trades_today = 0
         self.state.baseline_nav_today = self.state.sim_nav
         return events
 

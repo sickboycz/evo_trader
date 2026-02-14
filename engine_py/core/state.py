@@ -49,6 +49,25 @@ class Farm:
     farm_type: str
     eth_unlocked: bool = False
     holding: Holding = field(default_factory=lambda: Holding(symbol="USDT"))
+    nav: float = 0.0
+    exposure: float = 0.0
+    last_fill_ts: str | None = None
+    next_allowed_trade_ts: str | None = None
+    trades_today: int = 0
+    daily_trade_budget: int = 0
+    budget_remaining: int = 0
+    min_hold_min: int = 0
+    cooldown_min: int = 0
+    pending_target_exposure: float | None = None
+    confirm_counter: int = 0
+    last_gate_reason: str = "INIT"
+    turnover_notional_total: float = 0.0
+    fee_paid_total: float = 0.0
+    slippage_paid_total: float = 0.0
+    budget_exhausted_event_day: str | None = None
+    weight_target: float = 0.0
+    weight_current: float = 0.0
+    quarantined: bool = False
 
 
 @dataclass
@@ -87,6 +106,9 @@ class EngineState:
     binance_status_seq_last: int | None = None
     binance_last_seen_wall_ts: float | None = None
     binance_restart_count: int = 0
+    last_budget_reset_day: str | None = None
+    venture_quarantine_generations_remaining: int = 0
+    venture_quarantine_active: bool = False
     venue_mode: str = "market_data_only"
     execution_mode: str = "local_paper"
     live_trading_enabled: bool = False

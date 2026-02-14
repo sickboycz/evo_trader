@@ -19,6 +19,7 @@ class RouterDecision:
     accepted: bool
     reason: str
     fill: FillResult | None
+    farm_id: str | None = None
 
 
 @dataclass
@@ -41,21 +42,21 @@ class ExecutionRouter:
         decision_bar: MarketBar,
     ) -> RouterDecision:
         if intent.actor_type != "farm":
-            return RouterDecision(accepted=False, reason="non_farm_actor_forbidden", fill=None)
+            return RouterDecision(accepted=False, reason="non_farm_actor_forbidden", fill=None, farm_id=intent.farm_id)
 
         if state.orders_today >= state.rails.max_orders_per_day:
-            return RouterDecision(accepted=False, reason="order_rate_limit", fill=None)
+            return RouterDecision(accepted=False, reason="order_rate_limit", fill=None, farm_id=intent.farm_id)
 
         exposure = abs(intent.qty * decision_bar.close) / max(state.sim_nav, 1.0)
         if exposure > state.rails.max_exposure:
-            return RouterDecision(accepted=False, reason="max_exposure", fill=None)
+            return RouterDecision(accepted=False, reason="max_exposure", fill=None, farm_id=intent.farm_id)
 
         if state.sim_nav < state.baseline_nav_today * (1.0 - state.rails.max_daily_loss_pct):
-            return RouterDecision(accepted=False, reason="max_daily_loss", fill=None)
+            return RouterDecision(accepted=False, reason="max_daily_loss", fill=None, farm_id=intent.farm_id)
 
         order_type = intent.order_type.lower().strip() or self.config.exec_mode_default
         if order_type not in {"market", "limit"}:
-            return RouterDecision(accepted=False, reason="unsupported_order_type", fill=None)
+            return RouterDecision(accepted=False, reason="unsupported_order_type", fill=None, farm_id=intent.farm_id)
 
         state.orders_today += 1
 
@@ -77,7 +78,7 @@ class ExecutionRouter:
         )
         self._pending.append(pending)
 
-        return RouterDecision(accepted=True, reason="accepted_pending", fill=None)
+        return RouterDecision(accepted=True, reason="accepted_pending", fill=None, farm_id=intent.farm_id)
 
     def on_bar(self, state: EngineState, bar: MarketBar) -> list[RouterDecision]:
         decisions: list[RouterDecision] = []
@@ -93,17 +94,17 @@ class ExecutionRouter:
 
             if order.intent.order_type == "market":
                 fill = self._build_market_fill(state, order, bar)
-                decisions.append(RouterDecision(accepted=True, reason="filled_market", fill=fill))
+                decisions.append(RouterDecision(accepted=True, reason="filled_market", fill=fill, farm_id=order.intent.farm_id))
                 continue
 
             fill = self._build_limit_fill(state, order, bar)
             if fill is not None:
-                decisions.append(RouterDecision(accepted=True, reason="filled_limit", fill=fill))
+                decisions.append(RouterDecision(accepted=True, reason="filled_limit", fill=fill, farm_id=order.intent.farm_id))
                 continue
 
             order.remaining_ttl -= 1
             if order.remaining_ttl <= 0:
-                decisions.append(RouterDecision(accepted=False, reason="limit_ttl_expired", fill=None))
+                decisions.append(RouterDecision(accepted=False, reason="limit_ttl_expired", fill=None, farm_id=order.intent.farm_id))
             else:
                 still_pending.append(order)
 
@@ -158,6 +159,11 @@ class ExecutionRouter:
     def _apply_fill(self, state: EngineState, farm, fill: FillResult) -> None:
         farm.holding.qty = fill.position_after
         farm.holding.avg_price = fill.fill_price if fill.position_after != 0 else 0.0
+        farm.trades_today += 1
+        farm.budget_remaining = max(0, int(farm.budget_remaining) - 1)
+        farm.turnover_notional_total += fill.notional
+        farm.fee_paid_total += fill.fee_paid
+        farm.slippage_paid_total += fill.slippage_paid
 
         state.sim_nav -= fill.fee_paid + fill.slippage_paid
         state.trades_today += 1

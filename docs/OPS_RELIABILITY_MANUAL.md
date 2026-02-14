@@ -42,6 +42,17 @@ If Binance feed is DEGRADED (not stale):
   - exposure cap = `DEGRADED_EXPOSURE_CAP` (default 0.25)
   - trade budget factor = `DEGRADED_TRADE_BUDGET_FACTOR` (default 0.5)
 - emit DATA_DEGRADED once per incident and DATA_HEALTHY on return to HEALTHY
+If feed is HEALTHY/DEGRADED but strategy churn rises:
+- farms-only gates enforce stable trade count by construction:
+  - daily budgets per farm
+  - hysteresis + confirmation windows
+  - min-hold + cooldown anti-flip rails
+  - `trade_count == FARM_FILL count` invariant
+If Venture risk sandbox breaches DD/vol rails:
+- trigger `VENTURE_QUARANTINED`
+- clamp venture allocation toward `VENTURE_QUARANTINE_WEIGHT`
+- keep quarantine active for `VENTURE_QUARANTINE_GENS` generation ticks
+- emit `VENTURE_UNQUARANTINED` once release conditions are met
 If Binance sidecar instance restarts:
 - detect via `instance_id` change from `/status`
 - increment restart counter and emit SIDECAR_RESTARTED once per restart
@@ -68,6 +79,9 @@ Minimum:
 - error rates
 - data freshness age
 - disk usage and event write throughput
+- trades/day (state + per farm)
+- farm budget remaining (CORE_BTC / ADAPTIVE / VENTURE)
+- venture quarantine active flag + generations remaining
 
 ---
 

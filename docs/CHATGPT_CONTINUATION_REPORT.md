@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.6.0
+Version: 1.7.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `526edd8`
-- Focus delivered: degraded feed mode, sidecar heartbeat + restart detection, orchestration coupling, and chaos kill/freeze gate
+- Baseline before this patch: `beab255`
+- Focus delivered: farms-only trading, stable trade-count gates (budget/hysteresis/confirm/min-hold/cooldown), venture quarantine, and farm budget/reporting surfaces
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -101,6 +101,42 @@ Implications:
     - emit `SIM_RESUMED` when progression resumes
   - Incident events are written to run events and ops NDJSON log
 
+### Farms-only execution + anti-scalp gates (v1.7.0)
+- `engine_py/core/state.py`
+  - Farm registry expanded with deterministic gate/budget fields:
+    - `daily_trade_budget`, `budget_remaining`, `trades_today`
+    - `min_hold_min`, `cooldown_min`
+    - `pending_target_exposure`, `confirm_counter`, `last_gate_reason`
+    - `next_allowed_trade_ts`, per-farm cost/turnover accumulators
+  - Runtime state fields for budget reset + venture quarantine lifecycle
+- `engine_py/farms/gates.py` (+ `engine_py/farms/__init__.py`)
+  - Added `apply_trade_gates(...) -> (new_target, reason_code)` with reasons:
+    - `OK`, `BUDGET_EXHAUSTED`, `BELOW_HYSTERESIS`, `CONFIRM_NOT_MET`
+    - `MIN_HOLD_ACTIVE`, `COOLDOWN_ACTIVE`, `DATA_DEGRADED_CLAMP`, `EXEC_FROZEN`
+- `engine_py/core/simcore.py`
+  - Enforces farms-only order routing (`farm_id` required for all intents)
+  - Integrates gate module before any order intent routing
+  - Daily UTC budget reset with `FARM_BUDGET_RESET` events
+  - `FARM_BUDGET_EXHAUSTED` and sparse `FARM_GATE_BLOCKED` emission
+  - State-level trade counter invariant enforcement:
+    - `trade_count == number of FARM_FILL events`
+  - Tick payload now includes:
+    - state trades/day
+    - per-farm trades/day
+    - per-farm budget remaining
+    - per-farm turnover/day
+    - venture quarantine active flag
+  - Venture quarantine:
+    - triggers on DD/vol threshold breach
+    - emits `VENTURE_QUARANTINED`
+    - clamps venture weight to quarantine target for N generations
+    - emits `VENTURE_UNQUARANTINED` on release
+- `engine_py/execution/router.py`
+  - Fill application decrements per-farm budget on executed fills only
+  - Per-farm trade/cost counters updated on fill (stable trade semantics)
+- `engine_py/risk/metrics.py`
+  - Added helper metrics for trades/day and per-farm turnover/day
+
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`
   - Deterministic fill model with fees/slippage/latency/limit behavior
@@ -129,15 +165,21 @@ Implications:
   - Runs market-data-only self-check and uses configured `TRADING_SYMBOL` by default
 - `scripts/runtime_tests.py`, `scripts/runtime_chaos_tests.py`
   - Assert feed quality + heartbeat fields and dynamic configured symbol
+  - Runtime anti-scalp smoke: 1-day high-churn policy run stays within farm daily budget bounds
   - Chaos gate supports sidecar kill/restart assertion (`RUN_CHAOS_LIVE=1`)
 - `scripts/validate_runtime_config.py`
   - Enforces runtime policy consistency, including `BTC` vs stablecoin symbol constraint
 
 ### Unity/UX minimal updates
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
-  - Added formatter helpers for feed quality pill, degraded banner, freeze banner, last market bar timestamp, and sidecar restart count
+  - Added formatter helpers for:
+    - feed quality + freeze/degraded banners
+    - state trades today
+    - per-farm budgets
+    - venture quarantine badge
+    - farm inspector summary row (NAV/exposure/trades/budget/next trade/gate reason)
 - `unity_client/Assets/Scripts/TraderHudPresenter.cs`
-  - Default HUD text reflects market-data-only + local paper posture
+  - Default HUD text reflects market-data-only + local paper + farms-only posture
 
 ## 4) New/Updated Tests
 - `tests/test_binance_signing.py` (policy blocking of private endpoint paths)
@@ -152,6 +194,12 @@ Implications:
 - `tests/test_feed_gate_freezes_step.py`
 - `tests/test_feed_recovery_resumes.py`
 - `tests/test_stall_watchdog.py`
+- `tests/test_farm_budget_reset.py`
+- `tests/test_trade_budget_enforced.py`
+- `tests/test_hysteresis_confirm_steps.py`
+- `tests/test_min_hold_cooldown.py`
+- `tests/test_trade_count_matches_fills.py`
+- `tests/test_venture_quarantine.py`
 - Existing suites remain green
 
 ## 5) Docs Updated

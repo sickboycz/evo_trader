@@ -14,6 +14,8 @@ def test_engine_degraded_mode_clamps_trade_budget_and_exposure(tmp_path: Path) -
         mode="paper",
         clock=fake_clock,
         strategy_hysteresis=0.0,
+        farm_hysteresis_delta=0.0,
+        farm_confirm_steps=1,
         degraded_exposure_cap=0.000001,
         degraded_trade_budget_factor=0.5,
         ops_event_log_path=tmp_path / "ops_events.ndjson",
