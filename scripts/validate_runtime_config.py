@@ -14,7 +14,14 @@ REQUIRED_KEYS = [
     "IBKR_HOST",
     "IBKR_PORT",
     "IBKR_CLIENT_ID",
+    "BINANCE_API_KEY",
+    "BINANCE_API_SECRET",
 ]
+
+PROFILE_REQUIRED_KEYS = {
+    "full": REQUIRED_KEYS,
+    "binance-only": ["BINANCE_API_KEY", "BINANCE_API_SECRET"],
+}
 
 
 def load_env_file(path: Path) -> None:
@@ -37,12 +44,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Validate runtime credential/config env values")
     parser.add_argument("--env-file", default="config/runtime.env")
     parser.add_argument("--strict", action="store_true", help="exit non-zero if any required key is missing")
+    parser.add_argument("--profile", default="binance-only", choices=["binance-only", "full"])
     args = parser.parse_args()
 
     load_env_file(Path(args.env_file))
 
     missing: list[str] = []
-    for key in REQUIRED_KEYS:
+    for key in PROFILE_REQUIRED_KEYS[args.profile]:
         value = os.environ.get(key, "").strip()
         if value == "" or value.lower() in {"replace_me", "changeme"}:
             missing.append(key)

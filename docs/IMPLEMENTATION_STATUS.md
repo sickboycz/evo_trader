@@ -36,7 +36,7 @@ Validation baseline (latest local run):
   - Integrated smoke coverage via `scripts/discord_smoke.py` (started from e2e runner).
 - Runtime integration hardening: Complete
   - Control-plane returns computed status/forecast/checklist/ask responses from live artifacts and ops state.
-  - Binance sidecar provides deterministic runtime stream (`/next_bar`) and health endpoint.
+  - Binance sidecar provides deterministic stream and live WebSocket mode (`--mode ws`) with reconnect handling.
   - Runtime process-level tests in `scripts/runtime_tests.py`.
   - Restart/failure resilience checks in `scripts/runtime_chaos_tests.py`.
 - Prompt 11: Complete

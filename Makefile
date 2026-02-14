@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters check_config smoke_unity lint_unity calibration smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full smoke_unity lint_unity calibration smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -25,7 +25,10 @@ check_charters: bootstrap
 	$(PY) scripts/check_charters.py
 
 check_config: bootstrap
-	$(PY) scripts/validate_runtime_config.py --env-file config/runtime.env
+	$(PY) scripts/validate_runtime_config.py --env-file config/runtime.env --profile binance-only
+
+check_config_full: bootstrap
+	$(PY) scripts/validate_runtime_config.py --env-file config/runtime.env --profile full
 
 smoke_unity: bootstrap
 	$(PY) scripts/unity_smoke_render.py

@@ -38,6 +38,10 @@ make bootstrap
 ```bash
 make check_config
 ```
+For full-stack validation (email/discord/ibkr + binance):
+```bash
+make check_config_full
+```
 
 ### Primary Validation Commands
 ```bash
@@ -69,6 +73,7 @@ make verify_all
 - Discord integration smoke: `python scripts/discord_smoke.py`
 - IBKR sidecar paper check: `python -m sidecars.ibkr.app --paper-test`
 - Binance sidecar runtime stream: `python -m sidecars.binance.app --serve --port 8011 --seed 7`
+- Binance live WS mode: `python -m sidecars.binance.app --mode ws --serve --symbol BTCUSDT --interval 1m --port 8011`
 - Runtime chaos loop: `python scripts/runtime_chaos_tests.py --cycles 12`
 - Runtime soak loop: `python scripts/verify_soak.py --iterations 15 --cmd "make runtime_tests"`
 
