@@ -71,6 +71,14 @@ class EngineState:
     baseline_nav_today: float = 100_000.0
     paused: bool = False
     execution_enabled: bool = True
+    execution_frozen: bool = False
+    frozen_reason: str | None = None
+    market_data_ready: bool = False
+    last_sim_step_advanced_wall_ts: float = 0.0
+    last_market_bar_close_ts: str | None = None
+    last_sim_bar_close_ts: str | None = None
+    stall_incident_active: bool = False
+    data_stale_incident_active: bool = False
     venue_mode: str = "market_data_only"
     execution_mode: str = "local_paper"
     live_trading_enabled: bool = False

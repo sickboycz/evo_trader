@@ -84,7 +84,13 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
     )
     (artifact_dir / "events.ndjson").write_text("", encoding="utf-8")
 
-    ws_payload = {"ws_state": "STALE", "staleness_s": 48.2, "reconnects_total": 2, "gaps_detected_total": 1}
+    ws_payload = {
+        "ws_state": "STALE",
+        "staleness_s": 48.2,
+        "reconnects_total": 2,
+        "gaps_detected_total": 1,
+        "last_kline_close_ts": "2026-01-01T00:00:00Z",
+    }
 
     class _BinanceStatusHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A003
@@ -113,9 +119,13 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
         status = state.status_payload()
         assert status["binance"]["ws_state"] == "STALE"
         assert status["market_data_ready"] is False
+        assert status["execution_frozen"] is True
+        assert status["frozen_reason"] == "DATA_STALE"
         assert status["paper_execution_enabled"] is False
         assert status["broker_execution_ready"] is False
         assert status["live_trading_enabled"] is False
+        assert status["last_market_bar_close_ts"] == "2026-01-01T00:00:00Z"
+        assert status["ws_state"] == "STALE"
 
         # Repeat status call while still stale; event should be emitted once.
         _ = state.status_payload()
@@ -128,9 +138,12 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
 
         ws_payload["ws_state"] = "HEALTHY"
         ws_payload["staleness_s"] = 1.0
+        ws_payload["last_kline_close_ts"] = "2026-01-01T00:01:00Z"
         status_recovered = state.status_payload()
         assert status_recovered["market_data_ready"] is True
         assert status_recovered["paper_execution_enabled"] is True
+        assert status_recovered["execution_frozen"] is False
+        assert status_recovered["frozen_reason"] is None
 
         events = [
             json.loads(line)

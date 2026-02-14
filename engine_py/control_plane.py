@@ -30,6 +30,10 @@ class ControlPlaneState:
         self.execution_mode = os.environ.get("EXECUTION_MODE", "local_paper").strip()
         self.live_trading_enabled = os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"}
         self.trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
+        self.ws_stale_s = float(os.environ.get("WS_STALE_S", "15"))
+        self.ws_gap_tolerance_s = float(os.environ.get("WS_GAP_TOLERANCE_S", "70"))
+        ready_states = os.environ.get("MARKET_READY_WS_STATES", "HEALTHY,DEGRADED")
+        self.market_ready_ws_states = {part.strip().upper() for part in ready_states.split(",") if part.strip()}
 
     def _load_ops(self) -> dict:
         return load_state(self.ops_state_path)
@@ -59,6 +63,16 @@ class ControlPlaneState:
     @staticmethod
     def _now_ts() -> str:
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _now_wall_ts() -> float:
+        return datetime.now(timezone.utc).timestamp()
+
+    @staticmethod
+    def _float_or_none(value) -> float | None:
+        if isinstance(value, (int, float)):
+            return float(value)
+        return None
 
     def _append_runtime_event(self, event_type: str, payload: dict) -> None:
         events_path = self.runtime_event_log
@@ -107,6 +121,7 @@ class ControlPlaneState:
         default_payload = {
             "ws_state": "UNKNOWN",
             "staleness_s": None,
+            "last_message_ts": None,
             "reconnects_total": 0,
             "gaps_detected_total": 0,
             "last_kline_close_ts": None,
@@ -137,6 +152,7 @@ class ControlPlaneState:
             {
                 "ws_state": str(parsed.get("ws_state", "UNKNOWN")).upper(),
                 "staleness_s": parsed.get("staleness_s"),
+                "last_message_ts": parsed.get("last_message_ts"),
                 "reconnects_total": int(parsed.get("reconnects_total", 0) or 0),
                 "gaps_detected_total": int(parsed.get("gaps_detected_total", 0) or 0),
                 "last_kline_close_ts": parsed.get("last_kline_close_ts"),
@@ -175,8 +191,26 @@ class ControlPlaneState:
         mode = ops_state.get("mode", "replay")
         paused = bool(ops_state.get("paused", False))
         binance = self._binance_payload()
+        now_wall_ts = self._now_wall_ts()
         ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
-        market_data_ready = ws_state in {"HEALTHY", "DEGRADED"}
+        staleness_s = self._float_or_none(binance.get("staleness_s"))
+        last_market_bar_close_ts = binance.get("last_kline_close_ts") if isinstance(binance.get("last_kline_close_ts"), str) else None
+
+        state_changed = False
+        if last_market_bar_close_ts and last_market_bar_close_ts != ops_state.get("last_market_bar_close_ts"):
+            ops_state["last_market_bar_close_ts"] = last_market_bar_close_ts
+            ops_state["last_market_bar_advanced_wall_ts"] = now_wall_ts
+            state_changed = True
+
+        last_market_bar_advanced_wall_ts = self._float_or_none(ops_state.get("last_market_bar_advanced_wall_ts"))
+        ws_ok = ws_state in self.market_ready_ws_states
+        staleness_ok = staleness_s is not None and staleness_s <= self.ws_stale_s
+        close_adv_ok = (
+            last_market_bar_close_ts is not None
+            and last_market_bar_advanced_wall_ts is not None
+            and (now_wall_ts - last_market_bar_advanced_wall_ts) <= self.ws_gap_tolerance_s
+        )
+        market_data_ready = ws_ok and staleness_ok and close_adv_ok
         paper_allowed = self.execution_mode == "local_paper" and self.venue_mode == "market_data_only"
         paper_path_active = paper_allowed and mode in {"replay", "paper", "live"}
 
@@ -193,7 +227,7 @@ class ControlPlaneState:
                 },
             )
             ops_state["data_stale_incident"] = True
-            save_state(ops_state, self.ops_state_path)
+            state_changed = True
         elif (not stale_incident) and incident_flag:
             ops_state["data_stale_incident"] = False
             self._append_runtime_event(
@@ -203,9 +237,22 @@ class ControlPlaneState:
                     "last_kline_close_ts": binance.get("last_kline_close_ts"),
                 },
             )
+            state_changed = True
+
+        stall_incident_active = bool(ops_state.get("stall_incident_active", False))
+        execution_frozen = bool(ops_state.get("execution_frozen", False)) or stale_incident or stall_incident_active
+        frozen_reason = str(ops_state.get("frozen_reason", "")).strip() or None
+        if stale_incident:
+            frozen_reason = "DATA_STALE"
+        elif stall_incident_active:
+            frozen_reason = "SIM_STALL"
+        elif not execution_frozen:
+            frozen_reason = None
+
+        if state_changed:
             save_state(ops_state, self.ops_state_path)
 
-        paper_execution_enabled = paper_path_active and not paused and market_data_ready
+        paper_execution_enabled = paper_path_active and not paused and market_data_ready and not execution_frozen
         broker_execution_ready = False
         live_trading_enabled = False
         return {
@@ -215,6 +262,12 @@ class ControlPlaneState:
             "drift": drift,
             "go_live_state": drift.get("go_live_state", "unknown"),
             "market_data_ready": market_data_ready,
+            "execution_frozen": execution_frozen,
+            "frozen_reason": frozen_reason,
+            "ws_state": ws_state,
+            "staleness_s": staleness_s,
+            "last_market_bar_close_ts": last_market_bar_close_ts,
+            "last_sim_bar_close_ts": ops_state.get("last_sim_bar_close_ts"),
             "paper_execution_enabled": paper_execution_enabled,
             "broker_execution_ready": broker_execution_ready,
             "live_trading_enabled": live_trading_enabled,

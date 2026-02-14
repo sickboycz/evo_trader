@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.4.0
+Version: 1.5.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
 - Baseline before this patch: `dd0399c`
-- Focus delivered: Binance market-data-only policy + local paper execution realism + execution calibration + ops/control-plane wiring
+- Focus delivered: feed-aware execution freeze, stall watchdog, control-plane freeze fields, and Unity freeze banner for market-data-only operations
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -53,6 +53,34 @@ Implications:
     - `live_trading_enabled` (always false)
   - DATA_STALE / DATA_RECOVERED incident logging moved to ops runtime log (`outputs/ops/control_plane_events.ndjson`)
   - `/status` policy payload now includes `trading_symbol`
+  - `/status` now exposes:
+    - `execution_frozen`
+    - `frozen_reason`
+    - `ws_state`
+    - `staleness_s`
+    - `last_market_bar_close_ts`
+    - `last_sim_bar_close_ts`
+  - `paper_execution_enabled=false` whenever execution is frozen
+
+### Feed-aware engine hardening
+- `engine_py/core/state.py`
+  - Added freeze/stall tracking fields:
+    - `execution_frozen`, `frozen_reason`
+    - `last_sim_step_advanced_wall_ts`
+    - `last_market_bar_close_ts`, `last_sim_bar_close_ts`
+    - `data_stale_incident_active`, `stall_incident_active`
+- `engine_py/core/simcore.py`
+  - `market_data_ready` semantics now require:
+    - WS state in configurable ready set (default `HEALTHY|DEGRADED`)
+    - `staleness_s <= WS_STALE_S`
+    - closed-kline close timestamp advancing within tolerance (`WS_GAP_TOLERANCE_S`)
+  - On stale feed:
+    - freeze stepping, fills, fees/slippage application, and NAV market movement updates
+    - emit one-time `DATA_STALE`, then `DATA_RECOVERED` once recovered
+  - Stall watchdog (`STALL_S`, default 30s):
+    - if feed is ready but sim step does not advance, emit one-time `SIM_STALL` and freeze
+    - emit `SIM_RESUMED` when progression resumes
+  - Incident events are written to run events and ops NDJSON log
 
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`
@@ -87,7 +115,7 @@ Implications:
 
 ### Unity/UX minimal updates
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
-  - Added formatter helpers for data policy, execution state, liveness, drag, turnover
+  - Added formatter helpers for freeze banner and last market bar timestamp
 - `unity_client/Assets/Scripts/TraderHudPresenter.cs`
   - Default HUD text reflects market-data-only + local paper posture
 
@@ -98,6 +126,9 @@ Implications:
 - `tests/test_paper_execution_realism.py`
 - `tests/test_binance_sidecar.py` (self-check market-data-only semantics)
 - `tests/test_control_plane_state.py` (new status fields + stale/recovery incident behavior)
+- `tests/test_feed_gate_freezes_step.py`
+- `tests/test_feed_recovery_resumes.py`
+- `tests/test_stall_watchdog.py`
 - Existing suites remain green
 
 ## 5) Docs Updated

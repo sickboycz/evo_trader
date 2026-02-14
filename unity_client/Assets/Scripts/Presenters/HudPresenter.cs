@@ -35,6 +35,40 @@ namespace EvoCivTrader.Presenters
             return "Liveness: " + wsState + " | Paper " + execState;
         }
 
+        public static string FormatFreezeBanner(bool executionFrozen, string frozenReason, string lastMarketBarCloseTs, float? stalenessS)
+        {
+            if (!executionFrozen)
+            {
+                return string.Empty;
+            }
+
+            string reason = frozenReason == "SIM_STALL" ? "SIM STALL" : "DATA STALE";
+            string stale = stalenessS.HasValue ? stalenessS.Value.ToString("N1", CultureInfo.InvariantCulture) + "s" : "n/a";
+            string lastBar = string.IsNullOrWhiteSpace(lastMarketBarCloseTs) ? "n/a" : lastMarketBarCloseTs;
+            return "EXECUTION FROZEN: " + reason + " | Last bar " + lastBar + " | Staleness " + stale;
+        }
+
+        public static string FormatLastBarTimestamp(string lastMarketBarCloseTs)
+        {
+            string value = string.IsNullOrWhiteSpace(lastMarketBarCloseTs) ? "n/a" : lastMarketBarCloseTs;
+            return "Last market bar: " + value;
+        }
+
+        public static string FormatRecoveryToast(bool executionFrozen, string frozenReason)
+        {
+            if (executionFrozen)
+            {
+                return string.Empty;
+            }
+
+            if (frozenReason == "DATA_STALE" || frozenReason == "SIM_STALL")
+            {
+                return "Recovered: execution resumed";
+            }
+
+            return string.Empty;
+        }
+
         public static string FormatCostDrag(float feeDrag, float slippageDrag)
         {
             return "Costs: fee " + feeDrag.ToString("P3", CultureInfo.InvariantCulture) + ", slip " + slippageDrag.ToString("P3", CultureInfo.InvariantCulture);

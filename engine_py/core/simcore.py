@@ -4,10 +4,11 @@ import hashlib
 import json
 import os
 import random
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from engine_py.core.state import EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode
 from engine_py.council.council import CouncilEngine
@@ -56,6 +57,14 @@ class Engine:
         execution_config: ExecutionConfig | None = None,
         strategy_hysteresis: float = 0.0003,
         strategy_min_hold_steps: int = 2,
+        market_status_provider: Callable[[], dict[str, Any]] | None = None,
+        clock: Callable[[], float] | None = None,
+        market_data_gate_enabled: bool | None = None,
+        ws_ready_states: set[str] | None = None,
+        ws_stale_s: float | None = None,
+        ws_gap_tolerance_s: float | None = None,
+        stall_s: float | None = None,
+        ops_event_log_path: Path | None = None,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
@@ -81,6 +90,28 @@ class Engine:
 
         self._strategy_hysteresis = max(0.0, strategy_hysteresis)
         self._strategy_min_hold_steps = max(0, strategy_min_hold_steps)
+        self._clock = clock or time.time
+        self._market_status_provider = market_status_provider
+        env_gate_enabled = os.environ.get("ENGINE_FEED_GATE_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
+        default_gate_enabled = mode in {"paper", "live"} and env_gate_enabled
+        self._market_data_gate_enabled = default_gate_enabled if market_data_gate_enabled is None else bool(market_data_gate_enabled)
+        env_ready_states = {
+            part.strip().upper()
+            for part in os.environ.get("MARKET_READY_WS_STATES", "HEALTHY,DEGRADED").split(",")
+            if part.strip()
+        }
+        self._ws_ready_states = ws_ready_states or (env_ready_states if env_ready_states else {"HEALTHY", "DEGRADED"})
+        self._ws_stale_s = float(os.environ.get("WS_STALE_S", "15")) if ws_stale_s is None else float(ws_stale_s)
+        self._ws_gap_tolerance_s = (
+            float(os.environ.get("WS_GAP_TOLERANCE_S", "70")) if ws_gap_tolerance_s is None else float(ws_gap_tolerance_s)
+        )
+        self._stall_s = float(os.environ.get("STALL_S", "30")) if stall_s is None else float(stall_s)
+        self._ops_event_log_path = ops_event_log_path or Path(
+            os.environ.get("OPS_EVENT_LOG_PATH", "outputs/ops/control_plane_events.ndjson")
+        )
+        self._last_market_close_epoch: float | None = None
+        self._last_market_close_advanced_wall_ts = 0.0
+        self._last_sim_stepped_market_close_epoch: float | None = None
         stable_quotes = parse_stable_quotes(os.environ.get("STABLECOIN_QUOTES", ""))
         trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
         validate_btc_stable_symbol(trading_symbol, stable_quotes)
@@ -125,10 +156,14 @@ class Engine:
             raise ValueError("LIVE_TRADING_ENABLED must be disabled")
         self._t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self._last_event_hash: str | None = None
-        self._data_stale_incident_open = False
         self._last_bar: MarketBar | None = None
         self._last_price = 40_000.0
         self._last_fill_step = -1
+        self.state.last_sim_step_advanced_wall_ts = self._clock() if self._market_data_gate_enabled else 0.0
+        if self._market_data_gate_enabled:
+            self.state.execution_frozen = True
+            self.state.frozen_reason = "DATA_STALE"
+            self.state.execution_enabled = False
 
         self._append_event(
             {
@@ -175,6 +210,139 @@ class Engine:
         self._last_event_hash = hashlib.sha256(encoded).hexdigest()
         self.state.append_event(event)
 
+    @staticmethod
+    def _parse_iso_ts(raw: str | None) -> float | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _float_or_none(value: Any) -> float | None:
+        if isinstance(value, (int, float)):
+            return float(value)
+        return None
+
+    def _append_ops_incident(self, event: dict[str, Any]) -> None:
+        events_path = self._ops_event_log_path
+        events: list[dict[str, Any]] = []
+        if events_path.exists():
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        out = {"type": event["type"], "ts": event["ts"], "step": event["step"], "payload": event["payload"]}
+        if events:
+            previous = dict(events[-1])
+            encoded = json.dumps(previous, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            out["hash_prev"] = hashlib.sha256(encoded).hexdigest()
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(out, sort_keys=True) + "\n")
+
+    def _emit_incident(self, event_type: str, payload: dict[str, Any]) -> None:
+        event = {
+            "type": event_type,
+            "ts": self._ts(),
+            "step": self.state.step,
+            "payload": payload,
+        }
+        self._append_event(event)
+        self._append_ops_incident(event)
+
+    def _set_execution_frozen(self, reason: str | None) -> None:
+        self.state.execution_frozen = reason is not None
+        self.state.frozen_reason = reason
+        self.state.execution_enabled = not self.state.execution_frozen
+
+    def _handle_data_stale_incident(self) -> None:
+        if not self.state.data_stale_incident_active:
+            self._emit_incident(
+                "DATA_STALE",
+                {
+                    "ws_state": self.state.binance_ws_state,
+                    "staleness_s": self.state.binance_staleness_s,
+                    "reconnects_total": self.state.binance_reconnects_total,
+                    "gaps_detected_total": self.state.binance_gaps_detected_total,
+                    "last_kline_close_ts": self.state.last_market_bar_close_ts,
+                },
+            )
+            self.state.data_stale_incident_active = True
+
+    def _handle_data_recovered_incident(self) -> None:
+        if self.state.data_stale_incident_active:
+            self._emit_incident(
+                "DATA_RECOVERED",
+                {
+                    "ws_state": self.state.binance_ws_state,
+                    "last_kline_close_ts": self.state.last_market_bar_close_ts,
+                },
+            )
+            self.state.data_stale_incident_active = False
+
+    def _handle_stall_incident(self, now_wall_ts: float) -> None:
+        if self.state.stall_incident_active:
+            return
+        self._emit_incident(
+            "SIM_STALL",
+            {
+                "last_sim_step": self.state.step,
+                "last_sim_bar_close_ts": self.state.last_sim_bar_close_ts,
+                "last_market_bar_close_ts": self.state.last_market_bar_close_ts,
+                "wallclock_ts": datetime.fromtimestamp(now_wall_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            },
+        )
+        self.state.stall_incident_active = True
+        self._set_execution_frozen("SIM_STALL")
+
+    def _clear_stall_incident(self) -> None:
+        if not self.state.stall_incident_active:
+            return
+        self._emit_incident(
+            "SIM_RESUMED",
+            {
+                "last_sim_step": self.state.step,
+                "last_market_bar_close_ts": self.state.last_market_bar_close_ts,
+            },
+        )
+        self.state.stall_incident_active = False
+        if self.state.frozen_reason == "SIM_STALL":
+            self._set_execution_frozen(None)
+
+    def _has_new_closed_bar(self) -> bool:
+        if self._last_market_close_epoch is None:
+            return False
+        if self._last_sim_stepped_market_close_epoch is None:
+            return True
+        return self._last_market_close_epoch > self._last_sim_stepped_market_close_epoch
+
+    def _market_data_ready_from_state(self, now_wall_ts: float) -> bool:
+        ws_ok = self.state.binance_ws_state in self._ws_ready_states
+        staleness_ok = self.state.binance_staleness_s is not None and self.state.binance_staleness_s <= self._ws_stale_s
+        close_adv_ok = (
+            self.state.last_market_bar_close_ts is not None
+            and self._last_market_close_advanced_wall_ts > 0.0
+            and (now_wall_ts - self._last_market_close_advanced_wall_ts) <= self._ws_gap_tolerance_s
+        )
+        return ws_ok and staleness_ok and close_adv_ok
+
+    def _poll_market_status(self) -> None:
+        if self._market_status_provider is None:
+            return
+        try:
+            payload = self._market_status_provider()
+            if isinstance(payload, dict):
+                self.update_market_data_status(payload)
+            else:
+                self.update_market_data_status({"ws_state": "DOWN", "staleness_s": None})
+        except Exception:
+            self.update_market_data_status({"ws_state": "DOWN", "staleness_s": None})
+
     def _generate_bar(self) -> MarketBar:
         open_price = self._last_price
         drift = self.rng_sim.uniform(-0.0035, 0.0035)
@@ -188,44 +356,33 @@ class Engine:
     def update_market_data_status(self, status: dict[str, Any]) -> None:
         ws_state = str(status.get("ws_state", "UNKNOWN")).upper()
         self.state.binance_ws_state = ws_state
-        staleness = status.get("staleness_s")
-        self.state.binance_staleness_s = float(staleness) if isinstance(staleness, (int, float)) else None
+        self.state.binance_staleness_s = self._float_or_none(status.get("staleness_s"))
         self.state.binance_reconnects_total = int(status.get("reconnects_total", 0) or 0)
         self.state.binance_gaps_detected_total = int(status.get("gaps_detected_total", 0) or 0)
         last_close = status.get("last_kline_close_ts")
-        self.state.binance_last_kline_close_ts = str(last_close) if isinstance(last_close, str) else None
+        if isinstance(last_close, str):
+            self.state.binance_last_kline_close_ts = last_close
+            self.state.last_market_bar_close_ts = last_close
+            close_epoch = self._parse_iso_ts(last_close)
+            if close_epoch is not None:
+                if self._last_market_close_epoch is None or close_epoch > self._last_market_close_epoch:
+                    self._last_market_close_epoch = close_epoch
+                    self._last_market_close_advanced_wall_ts = self._clock()
+        else:
+            self.state.binance_last_kline_close_ts = None
+            self.state.last_market_bar_close_ts = None
 
-        stale_incident = self.state.execution_mode == "local_paper" and ws_state in {"STALE", "DOWN"}
-        self.state.execution_enabled = not stale_incident
+        now_wall_ts = self._clock()
+        self.state.market_data_ready = self._market_data_ready_from_state(now_wall_ts)
 
-        if stale_incident and not self._data_stale_incident_open:
-            self._append_event(
-                {
-                    "type": "DATA_STALE",
-                    "ts": self._ts(),
-                    "step": self.state.step,
-                    "payload": {
-                        "ws_state": ws_state,
-                        "staleness_s": self.state.binance_staleness_s,
-                        "reconnects_total": self.state.binance_reconnects_total,
-                        "gaps_detected_total": self.state.binance_gaps_detected_total,
-                    },
-                }
-            )
-            self._data_stale_incident_open = True
-        elif (not stale_incident) and self._data_stale_incident_open:
-            self._append_event(
-                {
-                    "type": "DATA_RECOVERED",
-                    "ts": self._ts(),
-                    "step": self.state.step,
-                    "payload": {
-                        "ws_state": ws_state,
-                        "last_kline_close_ts": self.state.binance_last_kline_close_ts,
-                    },
-                }
-            )
-            self._data_stale_incident_open = False
+        if not self.state.market_data_ready:
+            self._handle_data_stale_incident()
+            if self._market_data_gate_enabled:
+                self._set_execution_frozen("DATA_STALE")
+        else:
+            self._handle_data_recovered_incident()
+            if self._market_data_gate_enabled and self.state.frozen_reason == "DATA_STALE":
+                self._set_execution_frozen(None)
 
     def _emit_fill_event(self, fill, reason: str) -> None:
         self._append_event(
@@ -299,10 +456,58 @@ class Engine:
         )
         self._last_fill_step = self.state.step
 
+    def _record_step_advanced(self, now_wall_ts: float) -> None:
+        self.state.last_sim_step_advanced_wall_ts = now_wall_ts if self._market_data_gate_enabled else float(self.state.step)
+        self.state.last_sim_bar_close_ts = self.state.last_market_bar_close_ts
+        if self._last_market_close_epoch is not None:
+            self._last_sim_stepped_market_close_epoch = self._last_market_close_epoch
+        self._clear_stall_incident()
+
+    def _frozen_payload(self) -> dict[str, Any]:
+        return {
+            "frozen_reason": self.state.frozen_reason,
+            "market_data_ready": self.state.market_data_ready,
+            "ws_state": self.state.binance_ws_state,
+            "staleness_s": self.state.binance_staleness_s,
+            "last_market_bar_close_ts": self.state.last_market_bar_close_ts,
+            "last_sim_bar_close_ts": self.state.last_sim_bar_close_ts,
+        }
+
     def tick_sim(self) -> dict:
         if self.state.paused:
             return {"type": "ENGINE_PAUSED", "ts": self._ts(), "step": self.state.step, "payload": {"paused": True}}
 
+        if self._market_data_gate_enabled:
+            self._poll_market_status()
+            now_wall_ts = self._clock()
+            self.state.market_data_ready = self._market_data_ready_from_state(now_wall_ts)
+
+            if not self.state.market_data_ready:
+                self._handle_data_stale_incident()
+                self._set_execution_frozen("DATA_STALE")
+                return {"type": "ENGINE_FROZEN", "ts": self._ts(), "step": self.state.step, "payload": self._frozen_payload()}
+
+            self._handle_data_recovered_incident()
+            if self.state.frozen_reason == "DATA_STALE":
+                self._set_execution_frozen(None)
+
+            if not self._has_new_closed_bar():
+                stall_elapsed = now_wall_ts - self.state.last_sim_step_advanced_wall_ts
+                if stall_elapsed >= self._stall_s:
+                    self._handle_stall_incident(now_wall_ts)
+                if self.state.execution_frozen:
+                    return {"type": "ENGINE_FROZEN", "ts": self._ts(), "step": self.state.step, "payload": self._frozen_payload()}
+                return {
+                    "type": "ENGINE_WAITING_FOR_BAR",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": self._frozen_payload(),
+                }
+
+            if self.state.frozen_reason == "SIM_STALL":
+                self._set_execution_frozen(None)
+
+        self.state.execution_enabled = not self.state.execution_frozen
         self.state.step += 1
         bar = self._generate_bar()
 
@@ -405,6 +610,7 @@ class Engine:
         if self.state.step % self.config.council_interval_minutes == 0:
             self.tick_council_daily()
 
+        self._record_step_advanced(self._clock())
         return event
 
     def tick_generation(self) -> dict:

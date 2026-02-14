@@ -8,6 +8,7 @@ from sidecars.binance.app import (
     build_ws_uri,
     load_bars_from_csv,
     parse_binance_ws_payload,
+    parse_binance_ws_payload_details,
     run_self_check,
 )
 from sidecars.binance.config import BinanceConfig
@@ -83,6 +84,26 @@ def test_ws_stream_ingest_payload() -> None:
     bar = stream.next_bar()
     assert bar.symbol == "BTCUSDT"
     assert bar.close == 40050.0
+
+
+def test_parse_ws_closed_flag_string_false_is_not_treated_as_closed() -> None:
+    payload = {
+        "k": {
+            "t": 1704067200000,
+            "T": 1704067259999,
+            "s": "BTCUSDT",
+            "i": "1m",
+            "o": "40000.0",
+            "h": "40100.0",
+            "l": "39900.0",
+            "c": "40050.0",
+            "v": "12.3",
+            "x": "false",
+        }
+    }
+    parsed = parse_binance_ws_payload_details(payload, symbol="BTCUSDT", interval="1m")
+    assert parsed is not None
+    assert parsed["is_closed"] is False
 
 
 def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:

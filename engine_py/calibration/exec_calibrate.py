@@ -54,6 +54,7 @@ def _run_point(seed: int, steps: int, point: ExecCalibPoint) -> dict:
     engine = Engine(
         seed=seed,
         mode="paper",
+        market_data_gate_enabled=False,
         execution_config=ExecutionConfig(
             maker_fee_bps=point.maker_fee_bps,
             taker_fee_bps=point.taker_fee_bps,

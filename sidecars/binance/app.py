@@ -201,6 +201,16 @@ def parse_start_ts(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
 def load_bars_from_csv(path: Path, symbol: str, interval: str) -> list[RuntimeBar]:
     bars: list[RuntimeBar] = []
     with path.open("r", encoding="utf-8", newline="") as fh:
@@ -246,7 +256,7 @@ def parse_binance_ws_payload_details(payload: dict[str, Any], symbol: str, inter
     try:
         ts_ms = int(kline["t"])
         close_ts_ms = int(kline.get("T", ts_ms))
-        is_closed = bool(kline.get("x", False))
+        is_closed = _parse_bool(kline.get("x", False))
         ts = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         bar = RuntimeBar(
             symbol=str(kline.get("s", symbol)),
