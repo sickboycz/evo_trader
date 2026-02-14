@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
-from datetime import timedelta
+import hashlib
 from pathlib import Path
 
 from engine_py.core.simcore import Engine, EngineConfig
@@ -46,7 +45,7 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         moodix = ((seed + step) % 100) / 100.0
         strategy_id = "strat_mean_revert" if step % 2 else "strat_trend"
         project_id = "proj_riskrail" if step % 3 else "proj_rebalance"
-        ts = (engine._t0 + timedelta(minutes=engine.config.sim_tick_minutes * step)).isoformat().replace("+00:00", "Z")
+        ts = engine.timestamp_for_step(step)
         frames.append(
             engine.state.to_frame_row(
                 ts=ts,

@@ -49,16 +49,18 @@ class Engine:
         mode: str = "replay",
         config: EngineConfig | None = None,
         digest_path: Path | None = None,
+        rag_root: Path | None = None,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
+        run_id = f"run_seed_{seed}"
         self.idgen = DeterministicIdGen(seed=seed)
         self.rng_streams = RNGStreams(seed=seed)
         self.rng_sim = self.rng_streams.stream("sim")
         self.rng_generation = self.rng_streams.stream("generation")
         self.router = ExecutionRouter()
         self.council = CouncilEngine()
-        self.rag_store = RAGStore(root=self._default_rag_root())
+        self.rag_store = RAGStore(root=rag_root or self._default_rag_root(run_id=run_id))
         self.digest_path = digest_path
 
         family = Family(id=self.idgen.next("family"), name="Core Family")
@@ -78,7 +80,7 @@ class Engine:
             state_id=state_node.id,
         )
         self.state = EngineState(
-            run_id=f"run_seed_{seed}",
+            run_id=run_id,
             mode=mode,
             seed=seed,
             families=[family],
@@ -111,8 +113,8 @@ class Engine:
             }
         )
 
-    def _default_rag_root(self) -> Path:
-        return Path("outputs") / "rag"
+    def _default_rag_root(self, run_id: str) -> Path:
+        return Path("outputs") / "rag" / run_id
 
     def _ts(self) -> str:
         ts = self._t0 + timedelta(minutes=self.state.step * self.config.sim_tick_minutes)
@@ -240,6 +242,13 @@ class Engine:
         payload = self.state.to_dict()
         payload["snapshot_hash"] = self.snapshot_hash()
         return payload
+
+    def serialize_snapshot_json(self) -> str:
+        return json.dumps(self.serialize_snapshot(), sort_keys=True, separators=(",", ":"))
+
+    def timestamp_for_step(self, step: int) -> str:
+        ts = self._t0 + timedelta(minutes=step * self.config.sim_tick_minutes)
+        return ts.isoformat().replace("+00:00", "Z")
 
     def snapshot_hash(self) -> str:
         return self.state.snapshot_hash()
