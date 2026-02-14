@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,8 +12,8 @@ from typing import Any
 from engine_py.core.state import EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode
 from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
-from engine_py.execution.fill_models import OrderIntent
-from engine_py.execution.router import ExecutionRouter
+from engine_py.execution.fill_models import ExecutionConfig, MarketBar, OrderIntent
+from engine_py.execution.router import ExecutionRouter, make_limit_intent
 
 
 class DeterministicIdGen:
@@ -51,6 +52,9 @@ class Engine:
         config: EngineConfig | None = None,
         digest_path: Path | None = None,
         rag_root: Path | None = None,
+        execution_config: ExecutionConfig | None = None,
+        strategy_hysteresis: float = 0.0003,
+        strategy_min_hold_steps: int = 2,
     ) -> None:
         self.seed = seed
         self.config = config or EngineConfig()
@@ -59,10 +63,23 @@ class Engine:
         self.rng_streams = RNGStreams(seed=seed)
         self.rng_sim = self.rng_streams.stream("sim")
         self.rng_generation = self.rng_streams.stream("generation")
-        self.router = ExecutionRouter()
+        runtime_exec_cfg = execution_config or ExecutionConfig(
+            maker_fee_bps=float(os.environ.get("MAKER_FEE_BPS", "2.0")),
+            taker_fee_bps=float(os.environ.get("TAKER_FEE_BPS", "10.0")),
+            slippage_k=float(os.environ.get("SLIPPAGE_K", "0.12")),
+            slippage_max=float(os.environ.get("SLIPPAGE_MAX", "0.0025")),
+            latency_steps=int(os.environ.get("LATENCY_STEPS", "1")),
+            limit_ttl_steps=int(os.environ.get("LIMIT_TTL_STEPS", "3")),
+            limit_offset_bps=float(os.environ.get("LIMIT_OFFSET_BPS", "5.0")),
+            exec_mode_default=os.environ.get("EXEC_MODE_DEFAULT", "market").strip().lower(),
+        )
+        self.router = ExecutionRouter(config=runtime_exec_cfg)
         self.council = CouncilEngine()
         self.rag_store = RAGStore(root=rag_root or self._default_rag_root(run_id=run_id))
         self.digest_path = digest_path
+
+        self._strategy_hysteresis = max(0.0, strategy_hysteresis)
+        self._strategy_min_hold_steps = max(0, strategy_min_hold_steps)
 
         family = Family(id=self.idgen.next("family"), name="Core Family")
         state_node = StateNode(id=self.idgen.next("state"), name="Core State", family_id=family.id)
@@ -89,10 +106,22 @@ class Engine:
             farms=[farm],
             settlement=settlement,
             jobs=JobsOutput(quant_output=0.5, risk_output=0.5, ops_output=0.5),
+            venue_mode=os.environ.get("VENUE_MODE", "market_data_only").strip(),
+            execution_mode=os.environ.get("EXECUTION_MODE", "local_paper").strip(),
+            live_trading_enabled=os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"},
+            binance_marketdata_only=os.environ.get("BINANCE_MARKETDATA_ONLY", "1").strip().lower() in {"1", "true", "yes", "on"},
         )
+        if self.state.venue_mode == "market_data_only" and self.state.execution_mode != "local_paper":
+            raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
+        if self.state.live_trading_enabled:
+            raise ValueError("LIVE_TRADING_ENABLED must be disabled")
         self._t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self._last_event_hash: str | None = None
         self._data_stale_incident_open = False
+        self._last_bar: MarketBar | None = None
+        self._last_price = 40_000.0
+        self._last_fill_step = -1
+
         self._append_event(
             {
                 "type": "SETTLEMENT_FORMED",
@@ -111,7 +140,14 @@ class Engine:
                 "type": "POLICY_UPDATE",
                 "ts": self._ts(),
                 "step": self.state.step,
-                "payload": {"farm_only_trading": True, "eth_unlock": True},
+                "payload": {
+                    "farm_only_trading": True,
+                    "eth_unlock": True,
+                    "venue_mode": self.state.venue_mode,
+                    "execution_mode": self.state.execution_mode,
+                    "binance_marketdata_only": self.state.binance_marketdata_only,
+                    "live_trading_enabled": self.state.live_trading_enabled,
+                },
             }
         )
 
@@ -129,6 +165,16 @@ class Engine:
         self._last_event_hash = hashlib.sha256(encoded).hexdigest()
         self.state.append_event(event)
 
+    def _generate_bar(self) -> MarketBar:
+        open_price = self._last_price
+        drift = self.rng_sim.uniform(-0.0035, 0.0035)
+        close_price = max(1e-6, open_price * (1.0 + drift))
+        spread = abs(self.rng_sim.uniform(0.00025, 0.0025))
+        high = max(open_price, close_price) * (1.0 + spread)
+        low = min(open_price, close_price) * (1.0 - spread)
+        self._last_price = close_price
+        return MarketBar(ts=self._ts(), open=open_price, high=high, low=low, close=close_price)
+
     def update_market_data_status(self, status: dict[str, Any]) -> None:
         ws_state = str(status.get("ws_state", "UNKNOWN")).upper()
         self.state.binance_ws_state = ws_state
@@ -139,7 +185,7 @@ class Engine:
         last_close = status.get("last_kline_close_ts")
         self.state.binance_last_kline_close_ts = str(last_close) if isinstance(last_close, str) else None
 
-        stale_incident = self.state.mode in {"paper", "live"} and ws_state in {"STALE", "DOWN"}
+        stale_incident = self.state.execution_mode == "local_paper" and ws_state in {"STALE", "DOWN"}
         self.state.execution_enabled = not stale_incident
 
         if stale_incident and not self._data_stale_incident_open:
@@ -171,17 +217,108 @@ class Engine:
             )
             self._data_stale_incident_open = False
 
+    def _emit_fill_event(self, fill, reason: str) -> None:
+        self._append_event(
+            {
+                "type": "FARM_FILL",
+                "ts": self._ts(),
+                "step": self.state.step,
+                "payload": {
+                    "symbol": self.state.farms[0].holding.symbol,
+                    "side": "BUY" if fill.filled_qty > 0 else "SELL",
+                    "qty": abs(fill.filled_qty),
+                    "fill_price": round(fill.fill_price, 6),
+                    "fee": round(fill.fee_paid, 8),
+                    "slippage": round(fill.slippage_paid, 8),
+                    "latency_steps": fill.latency_steps,
+                    "order_type": fill.order_type,
+                    "notional": round(fill.notional, 6),
+                    "reason": reason,
+                },
+            }
+        )
+
+        before = fill.position_before
+        after = fill.position_after
+        before_sign = 0 if abs(before) < 1e-12 else (1 if before > 0 else -1)
+        after_sign = 0 if abs(after) < 1e-12 else (1 if after > 0 else -1)
+
+        if before_sign != 0 and (after_sign == 0 or after_sign != before_sign):
+            self._append_event(
+                {
+                    "type": "FARM_TRADE_CLOSE",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "symbol": self.state.farms[0].holding.symbol,
+                        "position_before": round(before, 8),
+                        "position_after": round(after, 8),
+                    },
+                }
+            )
+        if after_sign != 0 and (before_sign == 0 or after_sign != before_sign):
+            self._append_event(
+                {
+                    "type": "FARM_TRADE_OPEN",
+                    "ts": self._ts(),
+                    "step": self.state.step,
+                    "payload": {
+                        "symbol": self.state.farms[0].holding.symbol,
+                        "position_before": round(before, 8),
+                        "position_after": round(after, 8),
+                    },
+                }
+            )
+
+        self._append_event(
+            {
+                "type": "TRADE",
+                "ts": self._ts(),
+                "step": self.state.step,
+                "payload": {
+                    "accepted": True,
+                    "reason": reason,
+                    "farm_id": self.state.farms[0].id,
+                    "symbol": self.state.farms[0].holding.symbol,
+                    "fill_price": round(fill.fill_price, 6),
+                    "filled_qty": fill.filled_qty,
+                    "notional": round(fill.notional, 6),
+                    "order_type": fill.order_type,
+                },
+            }
+        )
+        self._last_fill_step = self.state.step
+
     def tick_sim(self) -> dict:
         if self.state.paused:
             return {"type": "ENGINE_PAUSED", "ts": self._ts(), "step": self.state.step, "payload": {"paused": True}}
 
         self.state.step += 1
-        delta = self.rng_sim.choice([-1.0, -0.5, 0.5, 1.0]) * 9.75
-        self.state.sim_nav += delta
+        bar = self._generate_bar()
+
+        if self.state.execution_enabled:
+            for decision in self.router.on_bar(self.state, bar):
+                if decision.accepted and decision.fill is not None:
+                    self._emit_fill_event(decision.fill, decision.reason)
+                elif not decision.accepted:
+                    self._append_event(
+                        {
+                            "type": "FARM_TRADE_CLOSE",
+                            "ts": self._ts(),
+                            "step": self.state.step,
+                            "payload": {"reason": decision.reason, "status": "cancelled"},
+                        }
+                    )
+
+        nav_mark_delta = (bar.close - bar.open) * self.state.farms[0].holding.qty
+        self.state.sim_nav += nav_mark_delta
         self.state.food_reserve += 1.5
 
         moodix = ((self.seed + self.state.step) % 100) / 100.0
         risk_score = self.state.step / max(1, self.config.council_interval_minutes)
+        fee_drag = self.state.total_fees_paid / max(self.state.sim_nav, 1.0)
+        slippage_drag = self.state.total_slippage_paid / max(self.state.sim_nav, 1.0)
+        turnover_per_day = self.state.turnover_notional_total / max(1, self.state.day + 1)
 
         event = {
             "type": "tick.close",
@@ -192,40 +329,65 @@ class Engine:
                 "food_reserve": round(self.state.food_reserve, 2),
                 "moodix_score": round(moodix, 6),
                 "risk_score": round(risk_score, 6),
+                "fee_drag": round(fee_drag, 8),
+                "slippage_drag": round(slippage_drag, 8),
+                "turnover_per_day": round(turnover_per_day, 6),
+                "trades_today": self.state.trades_today,
             },
         }
         self._append_event(event)
 
-        if self.state.step % 2 == 0 and self.state.execution_enabled:
-            intent = OrderIntent(
-                farm_id=self.state.farms[0].id,
-                symbol="BTCUSDT",
-                side="BUY" if (self.state.step // 2) % 2 else "SELL",
-                qty=0.01,
-                submitted_step=self.state.step,
-                submitted_ts=self._ts(),
-            )
-            decision = self.router.route(self.state, intent, next_bar_open=40_000.0 + self.state.step)
-            trade_event = {
-                "type": "TRADE",
-                "ts": self._ts(),
-                "step": self.state.step,
-                "payload": {
-                    "accepted": decision.accepted,
-                    "reason": decision.reason,
-                    "farm_id": intent.farm_id,
-                    "symbol": intent.symbol,
-                },
-            }
-            if decision.fill is not None:
-                trade_event["payload"].update(
-                    {
-                        "fill_price": round(decision.fill.fill_price, 6),
-                        "filled_qty": decision.fill.filled_qty,
-                        "notional": round(decision.fill.notional, 6),
-                    }
-                )
-            self._append_event(trade_event)
+        if self.state.execution_enabled and self._last_bar is not None and self.state.step % 2 == 0:
+            momentum = (self._last_bar.close - self._last_bar.open) / max(self._last_bar.open, 1e-6)
+            if abs(momentum) >= self._strategy_hysteresis:
+                desired_sign = 1 if momentum > 0 else -1
+                current_qty = self.state.farms[0].holding.qty
+                current_sign = 0 if abs(current_qty) < 1e-12 else (1 if current_qty > 0 else -1)
+
+                if (
+                    current_sign != 0
+                    and desired_sign != current_sign
+                    and self._last_fill_step >= 0
+                    and (self.state.step - self._last_fill_step) < self._strategy_min_hold_steps
+                ):
+                    self._append_event(
+                        {
+                            "type": "FARM_TRADE_OPEN",
+                            "ts": self._ts(),
+                            "step": self.state.step,
+                            "payload": {"status": "rejected", "reason": "min_hold_hysteresis"},
+                        }
+                    )
+                else:
+                    intent = OrderIntent(
+                        farm_id=self.state.farms[0].id,
+                        symbol="BTCUSDT",
+                        side="BUY" if desired_sign > 0 else "SELL",
+                        qty=0.01,
+                        submitted_step=self.state.step,
+                        submitted_ts=self._ts(),
+                        order_type=self.router.config.exec_mode_default,
+                    )
+                    intent = make_limit_intent(intent, self._last_bar, self.router.config)
+                    decision = self.router.submit(self.state, intent, decision_bar=self._last_bar)
+                    self._append_event(
+                        {
+                            "type": "FARM_TRADE_OPEN",
+                            "ts": self._ts(),
+                            "step": self.state.step,
+                            "payload": {
+                                "status": "accepted" if decision.accepted else "rejected",
+                                "reason": decision.reason,
+                                "symbol": intent.symbol,
+                                "side": intent.side,
+                                "qty": intent.qty,
+                                "order_type": intent.order_type,
+                                "limit_price": round(intent.limit_price, 6) if intent.limit_price is not None else None,
+                            },
+                        }
+                    )
+
+        self._last_bar = bar
 
         if self.state.step % self.config.generation_interval_minutes == 0:
             self.tick_generation()
@@ -275,6 +437,7 @@ class Engine:
             self._append_event(event)
         self.state.day += 1
         self.state.orders_today = 0
+        self.state.trades_today = 0
         self.state.baseline_nav_today = self.state.sim_nav
         return events
 

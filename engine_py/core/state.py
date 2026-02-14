@@ -71,11 +71,20 @@ class EngineState:
     baseline_nav_today: float = 100_000.0
     paused: bool = False
     execution_enabled: bool = True
+    venue_mode: str = "market_data_only"
+    execution_mode: str = "local_paper"
+    live_trading_enabled: bool = False
+    binance_marketdata_only: bool = True
     binance_ws_state: str = "UNKNOWN"
     binance_staleness_s: float | None = None
     binance_reconnects_total: int = 0
     binance_gaps_detected_total: int = 0
     binance_last_kline_close_ts: str | None = None
+    trades_today: int = 0
+    trades_total: int = 0
+    total_fees_paid: float = 0.0
+    total_slippage_paid: float = 0.0
+    turnover_notional_total: float = 0.0
     rails: RiskRails = field(default_factory=RiskRails)
     jobs: JobsOutput = field(default_factory=JobsOutput)
     families: list[Family] = field(default_factory=list)

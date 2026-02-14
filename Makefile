@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -41,6 +41,9 @@ lint_unity: bootstrap
 
 calibration: bootstrap
 	$(PY) -m engine_py.calibration.run_sweep --out outputs/calibration/calibration_summary.json
+
+calibrate_exec: bootstrap
+	$(PY) -m engine_py.calibration.exec_calibrate --out outputs/calibration/exec_calibration_summary.json
 
 smoke_e2e: bootstrap
 	./scripts/e2e_smoke.sh

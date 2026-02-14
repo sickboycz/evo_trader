@@ -8,7 +8,6 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any
 
 from sidecars.binance.client import BinanceRestClient
 from sidecars.binance.config import BinanceConfig, from_env
-from sidecars.redact import redact_mapping, redact_with_values
+from sidecars.redact import redact_mapping
 
 
 @dataclass(frozen=True)
@@ -300,7 +299,7 @@ class BinanceWSStream:
             self._queue.append(bar)
             self.liveness.on_bar(close_ts_ms=close_ts_ms, is_closed=is_closed)
 
-    def status(self) -> dict:
+    def status(self) -> dict[str, Any]:
         with self._lock:
             base = {
                 "started": self._started,
@@ -335,7 +334,7 @@ class BinanceWSStream:
                             self.liveness.mark_parse_error()
                             continue
                         self.ingest_payload(payload)
-            except Exception as exc:  # pragma: no cover - runtime reconnect path
+            except Exception as exc:  # pragma: no cover
                 with self._lock:
                     self._errors.append(str(exc))
                     self.liveness.mark_reconnect()
@@ -395,7 +394,7 @@ def make_stream(args, config: BinanceConfig):
     )
 
 
-def serve_stream(host: str, port: int, stream) -> None:
+def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
     if isinstance(stream, BinanceWSStream):
         stream.start_background()
 
@@ -403,9 +402,11 @@ def serve_stream(host: str, port: int, stream) -> None:
         if isinstance(stream, BinanceWSStream):
             payload = stream.status()
             payload["mode"] = "ws"
+            payload["policy"] = config.policy
             return payload
         return {
             "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
+            "policy": config.policy,
             "started": True,
             "ws_state": "N/A",
             "staleness_s": None,
@@ -434,7 +435,7 @@ def serve_stream(host: str, port: int, stream) -> None:
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
                 mode_name = getattr(stream, "__class__").__name__
-                self._send_json(200, {"status": "ok", "service": "binance", "mode": mode_name})
+                self._send_json(200, {"status": "ok", "service": "binance", "mode": mode_name, "policy": config.policy})
                 return
             if self.path == "/status":
                 self._send_json(200, status_payload())
@@ -455,47 +456,18 @@ def serve_stream(host: str, port: int, stream) -> None:
 
 def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     client = BinanceRestClient(config)
-    secret_values = [config.api_key, config.api_secret]
-
-    def _safe_detail(exc: Exception) -> str:
-        return redact_with_values(str(exc), secret_values)
-
-    def _suggest_test_quantity(exchange_info: dict[str, Any], symbol: str) -> str:
-        symbols = exchange_info.get("symbols")
-        if not isinstance(symbols, list):
-            return "0.001"
-        for entry in symbols:
-            if not isinstance(entry, dict) or entry.get("symbol") != symbol:
-                continue
-            filters = entry.get("filters", [])
-            if not isinstance(filters, list):
-                continue
-            for filt in filters:
-                if not isinstance(filt, dict) or filt.get("filterType") != "LOT_SIZE":
-                    continue
-                min_qty = str(filt.get("minQty", "0.001"))
-                step_size = str(filt.get("stepSize", "0.001"))
-                try:
-                    qty = Decimal(min_qty)
-                    step = Decimal(step_size)
-                except InvalidOperation:
-                    return "0.001"
-                if qty <= 0:
-                    qty = Decimal("0.001")
-                if step > 0:
-                    qty = (qty / step).to_integral_value() * step
-                text = format(qty, "f")
-                return text.rstrip("0").rstrip(".") if "." in text else text
-        return "0.001"
 
     summary: dict[str, Any] = {
         "mode": args.mode,
         "symbol": args.symbol,
         "interval": args.interval,
+        "policy": config.policy,
         "config": redact_mapping(
             {
-                "api_key": config.api_key,
-                "api_secret": config.api_secret,
+                "venue_mode": config.venue_mode,
+                "execution_mode": config.execution_mode,
+                "live_trading_enabled": config.live_trading_enabled,
+                "binance_marketdata_only": config.binance_marketdata_only,
                 "api_base_url": config.api_base_url,
                 "ws_base_url": args.ws_base_url or config.ws_base_url,
             }
@@ -504,8 +476,6 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
             "config": {"ok": True, "detail": "loaded"},
             "rest_time": {"ok": False, "detail": ""},
             "rest_exchange_info": {"ok": False, "detail": ""},
-            "rest_account": {"ok": None, "detail": "skipped"},
-            "rest_order_test": {"ok": None, "detail": "skipped"},
             "ws_message": {"ok": False, "detail": ""},
             "ws_closed_kline": {"ok": False, "detail": "not_observed"},
         },
@@ -518,31 +488,14 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
         payload = client.get_server_time()
         summary["checks"]["rest_time"] = {"ok": "serverTime" in payload, "detail": "ok"}
     except Exception as exc:
-        summary["checks"]["rest_time"] = {"ok": False, "detail": _safe_detail(exc)}
+        summary["checks"]["rest_time"] = {"ok": False, "detail": str(exc)}
 
-    exchange_info: dict[str, Any] = {}
     try:
-        exchange_info = client.get_exchange_info()
-        ok = isinstance(exchange_info, dict) and "symbols" in exchange_info
+        payload = client.get_exchange_info()
+        ok = isinstance(payload, dict) and "symbols" in payload
         summary["checks"]["rest_exchange_info"] = {"ok": ok, "detail": "ok" if ok else "missing_symbols"}
     except Exception as exc:
-        summary["checks"]["rest_exchange_info"] = {"ok": False, "detail": _safe_detail(exc)}
-
-    if config.has_api_credentials:
-        try:
-            payload = client.get_account()
-            ok = isinstance(payload, dict) and "balances" in payload
-            summary["checks"]["rest_account"] = {"ok": ok, "detail": "ok" if ok else "missing_balances"}
-        except Exception as exc:
-            summary["checks"]["rest_account"] = {"ok": False, "detail": _safe_detail(exc)}
-
-        try:
-            quantity = _suggest_test_quantity(exchange_info, args.symbol)
-            payload = client.test_order(symbol=args.symbol, side="BUY", order_type="MARKET", quantity=quantity)
-            ok = isinstance(payload, dict)
-            summary["checks"]["rest_order_test"] = {"ok": ok, "detail": "ok" if ok else "bad_response"}
-        except Exception as exc:
-            summary["checks"]["rest_order_test"] = {"ok": False, "detail": _safe_detail(exc)}
+        summary["checks"]["rest_exchange_info"] = {"ok": False, "detail": str(exc)}
 
     ws_base = args.ws_base_url or config.ws_base_url
     ws_uri = build_ws_uri(ws_base, symbol=args.symbol, interval=args.interval)
@@ -562,16 +515,25 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
             "detail": "closed_observed" if any(bool(item.get("is_closed", False)) for item in parsed) else "no_closed_kline_yet",
         }
     except Exception as exc:
-        summary["checks"]["ws_message"] = {"ok": False, "detail": _safe_detail(exc)}
+        summary["checks"]["ws_message"] = {"ok": False, "detail": str(exc)}
 
-    required = ["config", "rest_time", "rest_exchange_info", "ws_message"]
-    if config.has_api_credentials:
-        required += ["rest_account", "rest_order_test"]
+    market_data_ready = all(
+        bool(summary["checks"][name]["ok"])
+        for name in ["config", "rest_time", "rest_exchange_info", "ws_message"]
+    )
 
-    ok = all(bool(summary["checks"][name]["ok"]) for name in required)
-    summary["required_checks"] = required
-    summary["result"] = "PASS" if ok else "FAIL"
-    return (0 if ok else 1), summary
+    if market_data_ready and summary["checks"]["ws_closed_kline"]["ok"]:
+        overall = "OK"
+    elif market_data_ready:
+        overall = "DEGRADED"
+    else:
+        overall = "FAIL"
+
+    summary["market_data_ready"] = market_data_ready
+    summary["trade_ready"] = False
+    summary["trade_ready_reason"] = "policy_market_data_only"
+    summary["overall"] = overall
+    return (0 if market_data_ready else 1), summary
 
 
 def main() -> int:
@@ -606,7 +568,7 @@ def main() -> int:
     stream = make_stream(args, config)
 
     if args.serve:
-        serve_stream(args.host, args.port, stream)
+        serve_stream(args.host, args.port, stream, config)
         return 0
 
     if isinstance(stream, BinanceWSStream):

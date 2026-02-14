@@ -1,13 +1,24 @@
-from sidecars.binance.client import canonical_query, hmac_sha256_hex
+import pytest
+
+from sidecars.binance.client import BinanceRestClient, PolicyViolationError
+from sidecars.binance.config import BinanceConfig
 
 
-def test_canonical_query_has_stable_ordering() -> None:
-    params = {"symbol": "BTCUSDT", "timestamp": 1700000000123, "recvWindow": 5000}
-    assert canonical_query(params) == "recvWindow=5000&symbol=BTCUSDT&timestamp=1700000000123"
+def test_market_data_only_blocks_private_endpoint_calls() -> None:
+    config = BinanceConfig(
+        venue_mode="market_data_only",
+        execution_mode="local_paper",
+        live_trading_enabled=False,
+        binance_marketdata_only=True,
+        api_base_url="https://api.binance.com",
+        ws_base_url="wss://stream.binance.com:9443/ws",
+        timeout_sec=1.0,
+        max_retries=0,
+        backoff_base_sec=0.01,
+        ws_stale_s=15.0,
+        ws_gap_tolerance_s=70.0,
+    )
+    client = BinanceRestClient(config)
 
-
-def test_hmac_signature_matches_known_vector() -> None:
-    query = "recvWindow=5000&symbol=BTCUSDT&timestamp=1700000000123"
-    secret = "test_secret"
-    expected = "ea9c1f7e0e5604da1404d7813a3e3f2639654c342ef9d08e4d52be1644b3fc20"
-    assert hmac_sha256_hex(secret, query) == expected
+    with pytest.raises(PolicyViolationError):
+        client._request("GET", "/api/v3/account")

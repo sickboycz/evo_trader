@@ -31,6 +31,8 @@ jobs:
         run: make check_config
       - name: Calibration
         run: make calibration
+      - name: Execution Calibration
+        run: make calibrate_exec
       - name: Unity Smoke + Presenter Guard
         run: |
           make smoke_unity

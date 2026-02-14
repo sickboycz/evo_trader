@@ -112,13 +112,16 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
 
         status = state.status_payload()
         assert status["binance"]["ws_state"] == "STALE"
-        assert status["execution_enabled"] is False
+        assert status["market_data_ready"] is False
+        assert status["paper_execution_enabled"] is False
+        assert status["broker_execution_ready"] is False
+        assert status["live_trading_enabled"] is False
 
         # Repeat status call while still stale; event should be emitted once.
         _ = state.status_payload()
         stale_events = [
             json.loads(line)
-            for line in (artifact_dir / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            for line in state.runtime_event_log.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         assert len([evt for evt in stale_events if evt.get("type") == "DATA_STALE"]) == 1
@@ -126,11 +129,12 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
         ws_payload["ws_state"] = "HEALTHY"
         ws_payload["staleness_s"] = 1.0
         status_recovered = state.status_payload()
-        assert status_recovered["execution_enabled"] is True
+        assert status_recovered["market_data_ready"] is True
+        assert status_recovered["paper_execution_enabled"] is True
 
         events = [
             json.loads(line)
-            for line in (artifact_dir / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            for line in state.runtime_event_log.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         assert len([evt for evt in events if evt.get("type") == "DATA_RECOVERED"]) == 1

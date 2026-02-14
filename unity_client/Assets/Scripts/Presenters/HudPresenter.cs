@@ -18,5 +18,31 @@ namespace EvoCivTrader.Presenters
         {
             return "Go-live: " + goLiveState;
         }
+
+        public static string FormatDataPolicy(string policy)
+        {
+            return "DATA: BINANCE (" + policy + ")";
+        }
+
+        public static string FormatExecutionPolicy(string executionMode)
+        {
+            return "EXECUTION: " + executionMode;
+        }
+
+        public static string FormatLiveness(string wsState, bool paperExecutionEnabled)
+        {
+            string execState = paperExecutionEnabled ? "running" : "frozen";
+            return "Liveness: " + wsState + " | Paper " + execState;
+        }
+
+        public static string FormatCostDrag(float feeDrag, float slippageDrag)
+        {
+            return "Costs: fee " + feeDrag.ToString("P3", CultureInfo.InvariantCulture) + ", slip " + slippageDrag.ToString("P3", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatTurnover(float tradesPerDay)
+        {
+            return "Turnover: " + tradesPerDay.ToString("N2", CultureInfo.InvariantCulture) + " trades/day";
+        }
     }
 }

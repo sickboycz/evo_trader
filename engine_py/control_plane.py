@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -24,6 +25,10 @@ class ControlPlaneState:
         self.artifact_dir = artifact_dir
         self.ops_state_path = ops_state_path or DEFAULT_STATE_PATH
         self.binance_status_url = binance_status_url.strip()
+        self.runtime_event_log = self.ops_state_path.parent / "control_plane_events.ndjson"
+        self.venue_mode = os.environ.get("VENUE_MODE", "market_data_only").strip()
+        self.execution_mode = os.environ.get("EXECUTION_MODE", "local_paper").strip()
+        self.live_trading_enabled = os.environ.get("LIVE_TRADING_ENABLED", "0").strip() in {"1", "true", "yes", "on"}
 
     def _load_ops(self) -> dict:
         return load_state(self.ops_state_path)
@@ -55,8 +60,16 @@ class ControlPlaneState:
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _append_runtime_event(self, event_type: str, payload: dict) -> None:
-        events_path = self.artifact_dir / "events.ndjson"
-        events = self._load_events(limit=1)
+        events_path = self.runtime_event_log
+        events: list[dict] = []
+        if events_path.exists():
+            for line in events_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
         step = 0
         if events:
             try:
@@ -64,6 +77,10 @@ class ControlPlaneState:
             except (TypeError, ValueError):
                 step = 0
         event = {"type": event_type, "ts": self._now_ts(), "step": step, "payload": payload}
+        if events:
+            previous = dict(events[-1])
+            encoded = json.dumps(previous, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            event["hash_prev"] = hashlib.sha256(encoded).hexdigest()
         events_path.parent.mkdir(parents=True, exist_ok=True)
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, sort_keys=True) + "\n")
@@ -92,6 +109,7 @@ class ControlPlaneState:
             "reconnects_total": 0,
             "gaps_detected_total": 0,
             "last_kline_close_ts": None,
+            "policy": "market_data_only",
         }
         if not self.binance_status_url:
             payload = dict(default_payload)
@@ -121,6 +139,7 @@ class ControlPlaneState:
                 "reconnects_total": int(parsed.get("reconnects_total", 0) or 0),
                 "gaps_detected_total": int(parsed.get("gaps_detected_total", 0) or 0),
                 "last_kline_close_ts": parsed.get("last_kline_close_ts"),
+                "policy": str(parsed.get("policy", "market_data_only")),
             }
         )
         return payload
@@ -156,8 +175,11 @@ class ControlPlaneState:
         paused = bool(ops_state.get("paused", False))
         binance = self._binance_payload()
         ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
+        market_data_ready = ws_state in {"HEALTHY", "DEGRADED"}
+        paper_allowed = self.execution_mode == "local_paper" and self.venue_mode == "market_data_only"
+        paper_path_active = paper_allowed and mode in {"replay", "paper", "live"}
 
-        stale_incident = mode in {"paper", "live"} and ws_state in {"STALE", "DOWN"}
+        stale_incident = paper_path_active and not market_data_ready
         incident_flag = bool(ops_state.get("data_stale_incident", False))
         if stale_incident and not incident_flag:
             self._append_runtime_event(
@@ -182,15 +204,25 @@ class ControlPlaneState:
             )
             save_state(ops_state, self.ops_state_path)
 
-        execution_enabled = not paused and not stale_incident
+        paper_execution_enabled = paper_path_active and not paused and market_data_ready
+        broker_execution_ready = False
+        live_trading_enabled = False
         return {
             "mode": mode,
             "paused": paused,
             "ops_reason": ops_state.get("reason", ""),
             "drift": drift,
             "go_live_state": drift.get("go_live_state", "unknown"),
-            "execution_enabled": execution_enabled,
+            "market_data_ready": market_data_ready,
+            "paper_execution_enabled": paper_execution_enabled,
+            "broker_execution_ready": broker_execution_ready,
+            "live_trading_enabled": live_trading_enabled,
             "binance": binance,
+            "policy": {
+                "venue_mode": self.venue_mode,
+                "execution_mode": self.execution_mode,
+                "binance_marketdata_only": True,
+            },
             "updated_at": self._now_ts(),
         }
 

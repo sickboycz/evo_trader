@@ -5,22 +5,45 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _parse_bool(raw: str, default: bool) -> bool:
+    value = (raw or "").strip().lower()
+    if value == "":
+        return default
+    return value in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class BinanceConfig:
-    api_key: str
-    api_secret: str
+    venue_mode: str
+    execution_mode: str
+    live_trading_enabled: bool
+    binance_marketdata_only: bool
     api_base_url: str
     ws_base_url: str
-    recv_window_ms: int
     timeout_sec: float
     max_retries: int
     backoff_base_sec: float
     ws_stale_s: float
     ws_gap_tolerance_s: float
 
+    def validate_policy(self) -> None:
+        if self.venue_mode not in {"market_data_only", "broker_trade"}:
+            raise ValueError(f"invalid VENUE_MODE={self.venue_mode}")
+        if self.execution_mode not in {"local_paper", "broker_paper", "broker_live"}:
+            raise ValueError(f"invalid EXECUTION_MODE={self.execution_mode}")
+
+        if self.venue_mode == "market_data_only":
+            if not self.binance_marketdata_only:
+                raise ValueError("BINANCE_MARKETDATA_ONLY must be enabled when VENUE_MODE=market_data_only")
+            if self.execution_mode != "local_paper":
+                raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
+
+        if self.live_trading_enabled:
+            raise ValueError("LIVE_TRADING_ENABLED must remain disabled in this patch")
+
     @property
-    def has_api_credentials(self) -> bool:
-        return bool(self.api_key and self.api_secret)
+    def policy(self) -> str:
+        return "market_data_only" if self.venue_mode == "market_data_only" else "broker_trade"
 
 
 def load_env_file(path: Path) -> None:
@@ -41,15 +64,18 @@ def load_env_file(path: Path) -> None:
 
 def from_env(env_file: str = "config/runtime.env") -> BinanceConfig:
     load_env_file(Path(env_file))
-    return BinanceConfig(
-        api_key=os.environ.get("BINANCE_API_KEY", "").strip(),
-        api_secret=os.environ.get("BINANCE_API_SECRET", "").strip(),
+    config = BinanceConfig(
+        venue_mode=os.environ.get("VENUE_MODE", "market_data_only").strip(),
+        execution_mode=os.environ.get("EXECUTION_MODE", "local_paper").strip(),
+        live_trading_enabled=_parse_bool(os.environ.get("LIVE_TRADING_ENABLED", "0"), default=False),
+        binance_marketdata_only=_parse_bool(os.environ.get("BINANCE_MARKETDATA_ONLY", "1"), default=True),
         api_base_url=os.environ.get("BINANCE_API_BASE_URL", "https://api.binance.com").strip().rstrip("/"),
         ws_base_url=os.environ.get("BINANCE_WS_BASE_URL", "wss://stream.binance.com:9443/ws").strip(),
-        recv_window_ms=int(os.environ.get("BINANCE_RECV_WINDOW_MS", "5000")),
         timeout_sec=float(os.environ.get("BINANCE_HTTP_TIMEOUT_SEC", "8")),
         max_retries=int(os.environ.get("BINANCE_HTTP_MAX_RETRIES", "4")),
         backoff_base_sec=float(os.environ.get("BINANCE_HTTP_BACKOFF_BASE_SEC", "0.5")),
         ws_stale_s=float(os.environ.get("WS_STALE_S", "15")),
         ws_gap_tolerance_s=float(os.environ.get("WS_GAP_TOLERANCE_S", "70")),
     )
+    config.validate_policy()
+    return config

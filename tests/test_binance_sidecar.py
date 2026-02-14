@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from sidecars.binance.app import (
     BinanceWSStream,
@@ -7,7 +8,9 @@ from sidecars.binance.app import (
     build_ws_uri,
     load_bars_from_csv,
     parse_binance_ws_payload,
+    run_self_check,
 )
+from sidecars.binance.config import BinanceConfig
 
 
 def test_synthetic_stream_is_deterministic() -> None:
@@ -80,3 +83,42 @@ def test_ws_stream_ingest_payload() -> None:
     bar = stream.next_bar()
     assert bar.symbol == "BTCUSDT"
     assert bar.close == 40050.0
+
+
+def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:
+    config = BinanceConfig(
+        venue_mode="market_data_only",
+        execution_mode="local_paper",
+        live_trading_enabled=False,
+        binance_marketdata_only=True,
+        api_base_url="https://api.binance.com",
+        ws_base_url="wss://stream.binance.com:9443/ws",
+        timeout_sec=1.0,
+        max_retries=0,
+        backoff_base_sec=0.01,
+        ws_stale_s=15.0,
+        ws_gap_tolerance_s=70.0,
+    )
+    args = SimpleNamespace(
+        mode="ws",
+        symbol="BTCUSDT",
+        interval="1m",
+        ws_base_url="",
+        limit=1,
+        ws_timeout_sec=3.0,
+    )
+
+    monkeypatch.setattr("sidecars.binance.app.BinanceRestClient.get_server_time", lambda _self: {"serverTime": 1234})
+    monkeypatch.setattr("sidecars.binance.app.BinanceRestClient.get_exchange_info", lambda _self: {"symbols": []})
+
+    def _fake_asyncio_run(coro):
+        coro.close()
+        return [{"is_closed": True}]
+
+    monkeypatch.setattr("sidecars.binance.app.asyncio.run", _fake_asyncio_run)
+
+    code, summary = run_self_check(args, config)
+    assert code == 0
+    assert summary["market_data_ready"] is True
+    assert summary["trade_ready"] is False
+    assert summary["trade_ready_reason"] == "policy_market_data_only"

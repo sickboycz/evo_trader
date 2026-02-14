@@ -4,24 +4,42 @@ import argparse
 import os
 from pathlib import Path
 
-REQUIRED_KEYS = [
-    "EMAIL_IMAP_HOST",
-    "EMAIL_IMAP_USER",
-    "EMAIL_IMAP_PASSWORD",
-    "DISCORD_BOT_TOKEN",
-    "DISCORD_GUILD_ID",
-    "DISCORD_CHANNEL_ID",
-    "IBKR_HOST",
-    "IBKR_PORT",
-    "IBKR_CLIENT_ID",
-    "BINANCE_API_KEY",
-    "BINANCE_API_SECRET",
-]
-
 PROFILE_REQUIRED_KEYS = {
-    "full": REQUIRED_KEYS,
-    "binance-only": ["BINANCE_API_KEY", "BINANCE_API_SECRET"],
+    "full": [
+        "VENUE_MODE",
+        "EXECUTION_MODE",
+        "LIVE_TRADING_ENABLED",
+        "BINANCE_MARKETDATA_ONLY",
+        "EMAIL_IMAP_HOST",
+        "EMAIL_IMAP_USER",
+        "EMAIL_IMAP_PASSWORD",
+        "DISCORD_BOT_TOKEN",
+        "DISCORD_GUILD_ID",
+        "DISCORD_CHANNEL_ID",
+        "IBKR_HOST",
+        "IBKR_PORT",
+        "IBKR_CLIENT_ID",
+        "BINANCE_API_BASE_URL",
+        "BINANCE_WS_BASE_URL",
+    ],
+    "binance-only": [
+        "VENUE_MODE",
+        "EXECUTION_MODE",
+        "LIVE_TRADING_ENABLED",
+        "BINANCE_MARKETDATA_ONLY",
+        "BINANCE_API_BASE_URL",
+        "BINANCE_WS_BASE_URL",
+    ],
 }
+
+
+def _is_placeholder(value: str) -> bool:
+    v = value.strip().lower()
+    return v in {"", "replace_me", "changeme", "example", "null", "none"}
+
+
+def _parse_bool(raw: str) -> bool:
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_env_file(path: Path) -> None:
@@ -40,6 +58,30 @@ def load_env_file(path: Path) -> None:
             os.environ[key] = value
 
 
+def _validate_policy() -> list[str]:
+    errors: list[str] = []
+    venue_mode = os.environ.get("VENUE_MODE", "market_data_only").strip()
+    execution_mode = os.environ.get("EXECUTION_MODE", "local_paper").strip()
+    live = _parse_bool(os.environ.get("LIVE_TRADING_ENABLED", "0"))
+    market_data_only = _parse_bool(os.environ.get("BINANCE_MARKETDATA_ONLY", "1"))
+
+    if venue_mode not in {"market_data_only", "broker_trade"}:
+        errors.append("VENUE_MODE must be market_data_only|broker_trade")
+    if execution_mode not in {"local_paper", "broker_paper", "broker_live"}:
+        errors.append("EXECUTION_MODE must be local_paper|broker_paper|broker_live")
+
+    if venue_mode == "market_data_only":
+        if execution_mode != "local_paper":
+            errors.append("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
+        if not market_data_only:
+            errors.append("BINANCE_MARKETDATA_ONLY must be 1 when VENUE_MODE=market_data_only")
+
+    if live:
+        errors.append("LIVE_TRADING_ENABLED must be 0 in this cycle")
+
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate runtime credential/config env values")
     parser.add_argument("--env-file", default="config/runtime.env")
@@ -51,12 +93,18 @@ def main() -> int:
 
     missing: list[str] = []
     for key in PROFILE_REQUIRED_KEYS[args.profile]:
-        value = os.environ.get(key, "").strip()
-        if value == "" or value.lower() in {"replace_me", "changeme"}:
+        value = os.environ.get(key, "")
+        if _is_placeholder(value):
             missing.append(key)
+
+    policy_errors = _validate_policy()
 
     if missing:
         print("runtime_config_missing=" + ",".join(missing))
+    if policy_errors:
+        print("runtime_config_policy_errors=" + ";".join(policy_errors))
+
+    if missing or policy_errors:
         return 1 if args.strict else 0
 
     print("runtime_config_ok")

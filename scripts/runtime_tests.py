@@ -64,7 +64,10 @@ def main() -> int:
         status = _get("http://127.0.0.1:8093/status")
         assert "mode" in status and "go_live_state" in status
         assert "binance" in status and "ws_state" in status["binance"]
-        assert "execution_enabled" in status
+        assert "market_data_ready" in status
+        assert "paper_execution_enabled" in status
+        assert "broker_execution_ready" in status
+        assert "live_trading_enabled" in status
 
         forecast = _get("http://127.0.0.1:8093/forecast")
         assert forecast["forecast"] in {"favorable", "neutral", "defensive"}

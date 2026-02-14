@@ -21,6 +21,6 @@ def test_engine_freezes_execution_on_stale_feed_in_paper_mode() -> None:
     recovered = [evt for evt in engine.state.events if evt["type"] == "DATA_RECOVERED"]
     assert len(recovered) == 1
 
-    engine.run_steps(2)
+    engine.run_steps(8)
     trades_after_recovery = [evt for evt in engine.state.events if evt["type"] == "TRADE"]
     assert len(trades_after_recovery) >= 1

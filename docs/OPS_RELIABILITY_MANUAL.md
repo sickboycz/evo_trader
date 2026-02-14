@@ -14,7 +14,7 @@ A multi-process system fails in weird ways. This manual defines:
 ## Components to monitor
 - Engine (heartbeat, tick lag, queue depth, memory)
 - Storage (disk usage, write latency)
-- Binance sidecar (WS latency, REST error rate, last bar age)
+- Binance sidecar (WS latency, public REST error rate, last bar age)
 - IBKR sidecar (pacing, reconnects, last ack)
 - LLM providers (latency, failures)
 - Email ingest (last success timestamp)
@@ -32,9 +32,12 @@ And pushes alerts (email/discord).
 ---
 
 ## Graceful degradation rules
+If Binance market data sidecar unhealthy:
+- freeze local paper execution (`paper_execution_enabled=false`)
+- keep simulation loop alive
+- emit DATA_STALE once per incident and DATA_RECOVERED on recovery
 If broker sidecar unhealthy:
-- force paper mode
-- arm kill switch
+- keep broker execution disabled (broker path is out of scope in this cycle)
 If email digest missing:
 - proceed with council but show warning
 If LLM unavailable:
@@ -66,3 +69,10 @@ Minimum:
 - Engine memory leak or stall
 - Disk full
 - LLM hangs
+
+## Policy (Current Cycle)
+- `VENUE_MODE=market_data_only`
+- `EXECUTION_MODE=local_paper`
+- `BINANCE_MARKETDATA_ONLY=1`
+- `LIVE_TRADING_ENABLED=0`
+- Binance private endpoints and order placement are disabled by policy.

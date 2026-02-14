@@ -84,6 +84,8 @@ def main() -> int:
 
             assert "mode" in status
             assert "binance" in status and "ws_state" in status["binance"]
+            assert "market_data_ready" in status
+            assert "paper_execution_enabled" in status
             assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
             assert checklist["state"] in {"green", "yellow", "red"}
             assert bar["symbol"] == "BTCUSDT"
