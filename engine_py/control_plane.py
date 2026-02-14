@@ -12,6 +12,15 @@ from urllib.request import urlopen
 
 from engine_py.charter_gate import check_charters
 from engine_py.export.validate import validate_artifact_dir
+from engine_py.feed_quality import (
+    FEED_QUALITY_DEGRADED,
+    FEED_QUALITY_DOWN,
+    FEED_QUALITY_HEALTHY,
+    FEED_QUALITY_STALE,
+    FeedQualityConfig,
+    classify_feed_quality,
+    worse_feed_quality,
+)
 from engine_py.ops_state import DEFAULT_STATE_PATH, load_state, save_state
 
 
@@ -32,6 +41,9 @@ class ControlPlaneState:
         self.trading_symbol = os.environ.get("TRADING_SYMBOL", "BTCUSDT").strip().upper()
         self.ws_stale_s = float(os.environ.get("WS_STALE_S", "15"))
         self.ws_gap_tolerance_s = float(os.environ.get("WS_GAP_TOLERANCE_S", "70"))
+        self.gap_hard_count_5m = int(os.environ.get("GAP_HARD_COUNT_5M", "3"))
+        self.status_seq_stall_s = float(os.environ.get("STATUS_SEQ_STALL_S", "5"))
+        self.status_seq_hard_stall_s = float(os.environ.get("STATUS_SEQ_HARD_STALL_S", "15"))
         ready_states = os.environ.get("MARKET_READY_WS_STATES", "HEALTHY,DEGRADED")
         self.market_ready_ws_states = {part.strip().upper() for part in ready_states.split(",") if part.strip()}
 
@@ -119,11 +131,18 @@ class ControlPlaneState:
 
     def _binance_payload(self) -> dict:
         default_payload = {
+            "instance_id": None,
+            "started_at_ts": None,
+            "status_seq": None,
+            "last_status_emit_ts": None,
             "ws_state": "UNKNOWN",
+            "feed_quality_state": "UNKNOWN",
             "staleness_s": None,
             "last_message_ts": None,
             "reconnects_total": 0,
             "gaps_detected_total": 0,
+            "gaps_detected_5m": 0,
+            "bars_received_5m": 0,
             "last_kline_close_ts": None,
             "policy": "market_data_only",
         }
@@ -150,11 +169,18 @@ class ControlPlaneState:
         payload = dict(default_payload)
         payload.update(
             {
+                "instance_id": parsed.get("instance_id"),
+                "started_at_ts": parsed.get("started_at_ts"),
+                "status_seq": parsed.get("status_seq"),
+                "last_status_emit_ts": parsed.get("last_status_emit_ts"),
                 "ws_state": str(parsed.get("ws_state", "UNKNOWN")).upper(),
+                "feed_quality_state": str(parsed.get("feed_quality_state", parsed.get("ws_state", "UNKNOWN"))).upper(),
                 "staleness_s": parsed.get("staleness_s"),
                 "last_message_ts": parsed.get("last_message_ts"),
                 "reconnects_total": int(parsed.get("reconnects_total", 0) or 0),
                 "gaps_detected_total": int(parsed.get("gaps_detected_total", 0) or 0),
+                "gaps_detected_5m": int(parsed.get("gaps_detected_5m", 0) or 0),
+                "bars_received_5m": int(parsed.get("bars_received_5m", 0) or 0),
                 "last_kline_close_ts": parsed.get("last_kline_close_ts"),
                 "policy": str(parsed.get("policy", "market_data_only")),
             }
@@ -193,37 +219,113 @@ class ControlPlaneState:
         binance = self._binance_payload()
         now_wall_ts = self._now_wall_ts()
         ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
+        feed_quality_reported = str(binance.get("feed_quality_state", ws_state)).upper()
         staleness_s = self._float_or_none(binance.get("staleness_s"))
+        gaps_detected_5m = int(binance.get("gaps_detected_5m", 0) or 0)
         last_market_bar_close_ts = binance.get("last_kline_close_ts") if isinstance(binance.get("last_kline_close_ts"), str) else None
+        raw_instance_id = binance.get("instance_id")
+        instance_id = raw_instance_id.strip() if isinstance(raw_instance_id, str) and raw_instance_id.strip() else None
+        raw_started_at_ts = binance.get("started_at_ts")
+        started_at_ts = raw_started_at_ts.strip() if isinstance(raw_started_at_ts, str) and raw_started_at_ts.strip() else None
+        status_seq_raw = binance.get("status_seq")
+        status_seq = int(status_seq_raw) if isinstance(status_seq_raw, (int, float)) else None
 
         state_changed = False
+        previous_raw_instance_id = ops_state.get("binance_instance_id_last")
+        previous_instance_id = (
+            previous_raw_instance_id.strip()
+            if isinstance(previous_raw_instance_id, str) and previous_raw_instance_id.strip()
+            else None
+        )
+        previous_status_seq = ops_state.get("binance_status_seq_last")
+        previous_status_seq_i = int(previous_status_seq) if isinstance(previous_status_seq, (int, float)) else None
+        restart_count = int(ops_state.get("binance_restart_count", 0) or 0)
+
+        if instance_id:
+            if previous_instance_id and previous_instance_id != instance_id:
+                restart_count += 1
+                self._append_runtime_event(
+                    "SIDECAR_RESTARTED",
+                    {
+                        "previous_instance_id": previous_instance_id,
+                        "instance_id": instance_id,
+                        "started_at_ts": started_at_ts,
+                        "restart_count": restart_count,
+                    },
+                )
+                state_changed = True
+            if ops_state.get("binance_instance_id_last") != instance_id:
+                ops_state["binance_instance_id_last"] = instance_id
+                state_changed = True
+        if started_at_ts and ops_state.get("binance_instance_started_at_last") != started_at_ts:
+            ops_state["binance_instance_started_at_last"] = started_at_ts
+            state_changed = True
+        if restart_count != int(ops_state.get("binance_restart_count", 0) or 0):
+            ops_state["binance_restart_count"] = restart_count
+            state_changed = True
+
+        if status_seq is not None:
+            if previous_status_seq_i is None or status_seq > previous_status_seq_i:
+                ops_state["binance_last_seen_wall_ts"] = now_wall_ts
+                state_changed = True
+            if previous_status_seq_i != status_seq:
+                ops_state["binance_status_seq_last"] = status_seq
+                state_changed = True
+        binance_last_seen_wall_ts = self._float_or_none(ops_state.get("binance_last_seen_wall_ts"))
+
         if last_market_bar_close_ts and last_market_bar_close_ts != ops_state.get("last_market_bar_close_ts"):
             ops_state["last_market_bar_close_ts"] = last_market_bar_close_ts
             ops_state["last_market_bar_advanced_wall_ts"] = now_wall_ts
             state_changed = True
 
         last_market_bar_advanced_wall_ts = self._float_or_none(ops_state.get("last_market_bar_advanced_wall_ts"))
-        ws_ok = ws_state in self.market_ready_ws_states
-        staleness_ok = staleness_s is not None and staleness_s <= self.ws_stale_s
+        feed_quality_state = classify_feed_quality(
+            staleness_s,
+            gaps_detected_5m,
+            down=ws_state == FEED_QUALITY_DOWN,
+            config=FeedQualityConfig(stale_s=self.ws_stale_s, gap_hard_count_5m=self.gap_hard_count_5m),
+        )
+        if feed_quality_reported in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED, FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+            feed_quality_state = worse_feed_quality(feed_quality_state, feed_quality_reported)
+
         close_adv_ok = (
             last_market_bar_close_ts is not None
             and last_market_bar_advanced_wall_ts is not None
             and (now_wall_ts - last_market_bar_advanced_wall_ts) <= self.ws_gap_tolerance_s
         )
-        market_data_ready = ws_ok and staleness_ok and close_adv_ok
+        if feed_quality_state != FEED_QUALITY_DOWN and not close_adv_ok:
+            feed_quality_state = FEED_QUALITY_STALE
+
+        if (
+            feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
+            and staleness_s is not None
+            and staleness_s <= self.ws_stale_s
+        ):
+            if binance_last_seen_wall_ts is None:
+                feed_quality_state = FEED_QUALITY_DEGRADED
+            else:
+                status_seq_age = max(0.0, now_wall_ts - binance_last_seen_wall_ts)
+                if status_seq_age >= self.status_seq_hard_stall_s:
+                    feed_quality_state = FEED_QUALITY_STALE
+                elif status_seq_age >= self.status_seq_stall_s:
+                    feed_quality_state = FEED_QUALITY_DEGRADED
+
+        market_data_ready = feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
         paper_allowed = self.execution_mode == "local_paper" and self.venue_mode == "market_data_only"
         paper_path_active = paper_allowed and mode in {"replay", "paper", "live"}
 
-        stale_incident = paper_path_active and not market_data_ready
+        stale_incident = paper_path_active and feed_quality_state in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}
         incident_flag = bool(ops_state.get("data_stale_incident", False))
         if stale_incident and not incident_flag:
             self._append_runtime_event(
                 "DATA_STALE",
                 {
+                    "feed_quality_state": feed_quality_state,
                     "ws_state": ws_state,
                     "staleness_s": binance.get("staleness_s"),
                     "reconnects_total": binance.get("reconnects_total", 0),
                     "gaps_detected_total": binance.get("gaps_detected_total", 0),
+                    "gaps_detected_5m": gaps_detected_5m,
                 },
             )
             ops_state["data_stale_incident"] = True
@@ -233,10 +335,36 @@ class ControlPlaneState:
             self._append_runtime_event(
                 "DATA_RECOVERED",
                 {
+                    "feed_quality_state": feed_quality_state,
                     "ws_state": ws_state,
                     "last_kline_close_ts": binance.get("last_kline_close_ts"),
                 },
             )
+            state_changed = True
+
+        degraded_active = paper_path_active and feed_quality_state == FEED_QUALITY_DEGRADED
+        degraded_flag = bool(ops_state.get("data_degraded_incident", False))
+        if degraded_active and not degraded_flag:
+            self._append_runtime_event(
+                "DATA_DEGRADED",
+                {
+                    "ws_state": ws_state,
+                    "staleness_s": staleness_s,
+                    "gaps_detected_5m": gaps_detected_5m,
+                },
+            )
+            ops_state["data_degraded_incident"] = True
+            state_changed = True
+        elif (not degraded_active) and degraded_flag:
+            if paper_path_active and feed_quality_state == FEED_QUALITY_HEALTHY:
+                self._append_runtime_event(
+                    "DATA_HEALTHY",
+                    {
+                        "ws_state": ws_state,
+                        "staleness_s": staleness_s,
+                    },
+                )
+            ops_state["data_degraded_incident"] = False
             state_changed = True
 
         stall_incident_active = bool(ops_state.get("stall_incident_active", False))
@@ -255,6 +383,14 @@ class ControlPlaneState:
         paper_execution_enabled = paper_path_active and not paused and market_data_ready and not execution_frozen
         broker_execution_ready = False
         live_trading_enabled = False
+        binance_payload = dict(binance)
+        binance_payload["instance_id"] = instance_id
+        binance_payload["started_at_ts"] = started_at_ts
+        binance_payload["status_seq"] = status_seq
+        binance_payload["restart_count"] = restart_count
+        binance_payload["last_seen_wall_ts"] = binance_last_seen_wall_ts
+        binance_payload["feed_quality_state"] = feed_quality_state
+
         return {
             "mode": mode,
             "paused": paused,
@@ -264,6 +400,7 @@ class ControlPlaneState:
             "market_data_ready": market_data_ready,
             "execution_frozen": execution_frozen,
             "frozen_reason": frozen_reason,
+            "feed_quality_state": feed_quality_state,
             "ws_state": ws_state,
             "staleness_s": staleness_s,
             "last_market_bar_close_ts": last_market_bar_close_ts,
@@ -271,7 +408,7 @@ class ControlPlaneState:
             "paper_execution_enabled": paper_execution_enabled,
             "broker_execution_ready": broker_execution_ready,
             "live_trading_enabled": live_trading_enabled,
-            "binance": binance,
+            "binance": binance_payload,
             "policy": {
                 "venue_mode": self.venue_mode,
                 "execution_mode": self.execution_mode,

@@ -85,10 +85,15 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
     (artifact_dir / "events.ndjson").write_text("", encoding="utf-8")
 
     ws_payload = {
+        "instance_id": "binance-a",
+        "started_at_ts": "2026-01-01T00:00:00Z",
+        "status_seq": 1,
         "ws_state": "STALE",
         "staleness_s": 48.2,
         "reconnects_total": 2,
         "gaps_detected_total": 1,
+        "gaps_detected_5m": 1,
+        "bars_received_5m": 5,
         "last_kline_close_ts": "2026-01-01T00:00:00Z",
     }
 
@@ -121,11 +126,14 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
         assert status["market_data_ready"] is False
         assert status["execution_frozen"] is True
         assert status["frozen_reason"] == "DATA_STALE"
+        assert status["feed_quality_state"] in {"STALE", "DOWN"}
         assert status["paper_execution_enabled"] is False
         assert status["broker_execution_ready"] is False
         assert status["live_trading_enabled"] is False
         assert status["last_market_bar_close_ts"] == "2026-01-01T00:00:00Z"
         assert status["ws_state"] == "STALE"
+        assert status["binance"]["instance_id"] == "binance-a"
+        assert status["binance"]["restart_count"] == 0
 
         # Repeat status call while still stale; event should be emitted once.
         _ = state.status_payload()
@@ -138,9 +146,12 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
 
         ws_payload["ws_state"] = "HEALTHY"
         ws_payload["staleness_s"] = 1.0
+        ws_payload["status_seq"] = 2
+        ws_payload["gaps_detected_5m"] = 0
         ws_payload["last_kline_close_ts"] = "2026-01-01T00:01:00Z"
         status_recovered = state.status_payload()
         assert status_recovered["market_data_ready"] is True
+        assert status_recovered["feed_quality_state"] in {"HEALTHY", "DEGRADED"}
         assert status_recovered["paper_execution_enabled"] is True
         assert status_recovered["execution_frozen"] is False
         assert status_recovered["frozen_reason"] is None
@@ -151,6 +162,66 @@ def test_status_includes_binance_and_emits_single_data_stale_per_incident(tmp_pa
             if line.strip()
         ]
         assert len([evt for evt in events if evt.get("type") == "DATA_RECOVERED"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_control_plane_detects_sidecar_restart_by_instance_id(tmp_path: Path) -> None:
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "drift_report.json").write_text(
+        '{"go_live_state":"green","paper_only":false,"reasons":[],"metrics":{}}',
+        encoding="utf-8",
+    )
+    ws_payload = {
+        "instance_id": "binance-1",
+        "started_at_ts": "2026-01-01T00:00:00Z",
+        "status_seq": 1,
+        "ws_state": "HEALTHY",
+        "staleness_s": 1.0,
+        "gaps_detected_5m": 0,
+        "last_kline_close_ts": "2026-01-01T00:00:00Z",
+    }
+
+    class _BinanceStatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(ws_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _BinanceStatusHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        state = ControlPlaneState(
+            artifact_dir=artifact_dir,
+            ops_state_path=tmp_path / "state.json",
+            binance_status_url=f"http://127.0.0.1:{server.server_port}/status",
+        )
+        state.switch_mode("paper")
+        first = state.status_payload()
+        assert first["binance"]["restart_count"] == 0
+
+        ws_payload["instance_id"] = "binance-2"
+        ws_payload["started_at_ts"] = "2026-01-01T00:01:00Z"
+        ws_payload["status_seq"] = 1
+        ws_payload["last_kline_close_ts"] = "2026-01-01T00:01:00Z"
+        second = state.status_payload()
+        assert second["binance"]["restart_count"] == 1
+
+        events = [
+            json.loads(line)
+            for line in state.runtime_event_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len([evt for evt in events if evt.get("type") == "SIDECAR_RESTARTED"]) == 1
     finally:
         server.shutdown()
         server.server_close()

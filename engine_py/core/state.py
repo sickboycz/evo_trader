@@ -79,6 +79,14 @@ class EngineState:
     last_sim_bar_close_ts: str | None = None
     stall_incident_active: bool = False
     data_stale_incident_active: bool = False
+    data_degraded_incident_active: bool = False
+    binance_feed_quality_state: str = "UNKNOWN"
+    binance_gaps_detected_5m: int = 0
+    binance_instance_id_last: str | None = None
+    binance_instance_started_at_last: str | None = None
+    binance_status_seq_last: int | None = None
+    binance_last_seen_wall_ts: float | None = None
+    binance_restart_count: int = 0
     venue_mode: str = "market_data_only"
     execution_mode: str = "local_paper"
     live_trading_enabled: bool = False

@@ -4,7 +4,7 @@ namespace EvoCivTrader.UI
 {
     public class TraderHudPresenter : MonoBehaviour
     {
-        [SerializeField] private string statusText = "DATA: BINANCE (market_data_only) | EXECUTION: local_paper | LIVE_TRADING_ENABLED=0";
+        [SerializeField] private string statusText = "DATA: BINANCE (market_data_only) | EXECUTION: local_paper | FEED: HEALTHY | LIVE_TRADING_ENABLED=0";
 
         public string GetStatusText()
         {

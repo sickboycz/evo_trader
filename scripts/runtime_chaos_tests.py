@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import subprocess
 import time
@@ -63,6 +64,17 @@ def restart(proc: subprocess.Popen, starter) -> subprocess.Popen:
     return starter()
 
 
+def wait_for_condition(checker, timeout_s: float, sleep_s: float = 0.1):
+    deadline = time.time() + timeout_s
+    last = None
+    while time.time() < deadline:
+        last = checker()
+        if last:
+            return last
+        time.sleep(sleep_s)
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Runtime chaos tests: restart services during traffic")
     parser.add_argument("--cycles", type=int, default=12)
@@ -81,6 +93,41 @@ def main() -> int:
     rng = random.Random(29)
     try:
         time.sleep(0.8)
+        initial_status = get_json(f"http://127.0.0.1:{cp_port}/status")
+        initial_instance_id = initial_status.get("binance", {}).get("instance_id")
+
+        if os.environ.get("RUN_CHAOS_LIVE", "1").strip().lower() in {"1", "true", "yes", "on"}:
+            binance.terminate()
+            binance.wait(timeout=5)
+
+            frozen_status = wait_for_condition(
+                lambda: (
+                    status
+                    if (
+                        (status := get_json(f"http://127.0.0.1:{cp_port}/status")).get("execution_frozen") is True
+                        and status.get("feed_quality_state") in {"STALE", "DOWN"}
+                    )
+                    else None
+                ),
+                timeout_s=2.0,
+            )
+            assert frozen_status is not None, "engine/control-plane did not freeze within 2s after sidecar kill"
+
+            binance = start_binance(binance_port, seed=31, symbol=expected_symbol)
+            recovered_status = wait_for_condition(
+                lambda: (
+                    status
+                    if (
+                        (status := get_json(f"http://127.0.0.1:{cp_port}/status")).get("binance", {}).get("restart_count", 0) >= 1
+                        and status.get("binance", {}).get("instance_id") != initial_instance_id
+                        and status.get("feed_quality_state") in {"HEALTHY", "DEGRADED"}
+                    )
+                    else None
+                ),
+                timeout_s=6.0,
+            )
+            assert recovered_status is not None, "sidecar restart was not detected or feed did not recover"
+
         for idx in range(args.cycles):
             status = get_json(f"http://127.0.0.1:{cp_port}/status")
             forecast = get_json(f"http://127.0.0.1:{cp_port}/forecast")
@@ -90,7 +137,9 @@ def main() -> int:
             assert "mode" in status
             assert "binance" in status and "ws_state" in status["binance"]
             assert "market_data_ready" in status
+            assert "feed_quality_state" in status
             assert "paper_execution_enabled" in status
+            assert "restart_count" in status["binance"]
             assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
             assert checklist["state"] in {"green", "yellow", "red"}
             assert bar["symbol"] == expected_symbol

@@ -6,6 +6,7 @@ import csv
 import json
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+from engine_py.feed_quality import FeedQualityConfig, classify_feed_quality
 from engine_py.policy.symbols import validate_btc_stable_symbol
 from sidecars.binance.client import BinanceRestClient
 from sidecars.binance.config import BinanceConfig, from_env
@@ -99,6 +101,7 @@ class ReplayBarStream:
 class WsLivenessConfig:
     stale_s: float = 15.0
     gap_tolerance_s: float = 70.0
+    gap_hard_count_5m: int = 3
 
 
 class WsLivenessTracker:
@@ -170,26 +173,32 @@ class WsLivenessTracker:
     def ws_state(self) -> str:
         stale = self.staleness_s()
         gap_recent = len(self._gap_ts_5m)
-        if self._down:
-            return "DOWN"
-        if stale >= 3 * self.config.stale_s or gap_recent >= 3:
-            return "STALE"
-        if stale > self.config.stale_s or gap_recent > 0:
-            return "DEGRADED"
-        return "HEALTHY"
+        return classify_feed_quality(
+            stale,
+            gap_recent,
+            down=self._down,
+            config=FeedQualityConfig(
+                stale_s=self.config.stale_s,
+                gap_hard_count_5m=self.config.gap_hard_count_5m,
+            ),
+        )
 
     def snapshot(self) -> dict[str, Any]:
         stale = self.staleness_s()
+        gaps_5m = len(self._gap_ts_5m)
+        feed_quality_state = self.ws_state()
         last_close = None
         if self.last_kline_close_ts is not None:
             last_close = datetime.fromtimestamp(self.last_kline_close_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         return {
-            "ws_state": self.ws_state(),
+            "ws_state": feed_quality_state,
+            "feed_quality_state": feed_quality_state,
             "staleness_s": round(stale, 3) if stale < 1e8 else None,
             "last_message_ts": self.last_message_ts,
             "last_kline_close_ts": last_close,
             "bars_received_total": self.bars_received_total,
             "bars_received_5m": self.bars_received_5m,
+            "gaps_detected_5m": gaps_5m,
             "parse_errors_total": self.parse_errors_total,
             "reconnects_total": self.reconnects_total,
             "gaps_detected_total": self.gaps_detected_total,
@@ -199,6 +208,14 @@ class WsLivenessTracker:
 
 def parse_start_ts(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _new_instance_id() -> str:
+    return f"binance-{uuid.uuid4().hex[:8]}"
 
 
 def _parse_bool(value: Any) -> bool:
@@ -287,11 +304,15 @@ class BinanceWSStream:
     ) -> None:
         self.symbol = symbol
         self.interval = interval
+        self.instance_id = _new_instance_id()
+        self.started_at_ts = _utc_now_iso()
         self.ws_uri = build_ws_uri(ws_base_url, symbol=symbol, interval=interval)
         self.reconnect_delay_sec = reconnect_delay_sec
         self._queue: deque[RuntimeBar] = deque(maxlen=queue_size)
         self._latest: RuntimeBar | None = None
         self._errors: deque[str] = deque(maxlen=32)
+        self._status_seq = 0
+        self._last_status_emit_ts: float | None = None
         self._lock = threading.Lock()
         self._started = False
         self.liveness = WsLivenessTracker(interval=interval, config=WsLivenessConfig(stale_s=stale_s, gap_tolerance_s=gap_tolerance_s))
@@ -312,7 +333,13 @@ class BinanceWSStream:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            self._status_seq += 1
+            self._last_status_emit_ts = time.time()
             base = {
+                "instance_id": self.instance_id,
+                "started_at_ts": self.started_at_ts,
+                "status_seq": self._status_seq,
+                "last_status_emit_ts": self._last_status_emit_ts,
                 "started": self._started,
                 "ws_uri": self.ws_uri,
                 "queue_depth": len(self._queue),
@@ -409,6 +436,10 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
     if isinstance(stream, BinanceWSStream):
         stream.start_background()
 
+    static_instance_id = _new_instance_id()
+    static_started_at_ts = _utc_now_iso()
+    static_status_seq = {"value": 0}
+
     def status_payload() -> dict[str, Any]:
         if isinstance(stream, BinanceWSStream):
             payload = stream.status()
@@ -416,17 +447,26 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
             payload["policy"] = config.policy
             payload["symbol"] = stream.symbol
             return payload
+        static_status_seq["value"] += 1
+        now_ts = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return {
+            "instance_id": static_instance_id,
+            "started_at_ts": static_started_at_ts,
+            "status_seq": static_status_seq["value"],
+            "last_status_emit_ts": now_ts,
             "mode": "replay" if isinstance(stream, ReplayBarStream) else "synthetic",
             "policy": config.policy,
             "symbol": getattr(stream, "symbol", config.trading_symbol),
             "started": True,
-            "ws_state": "N/A",
-            "staleness_s": None,
-            "last_message_ts": None,
-            "last_kline_close_ts": None,
+            "feed_quality_state": "HEALTHY",
+            "ws_state": "HEALTHY",
+            "staleness_s": 0.0,
+            "last_message_ts": now_ts,
+            "last_kline_close_ts": now_iso,
             "bars_received_total": None,
-            "bars_received_5m": None,
+            "bars_received_5m": 1,
+            "gaps_detected_5m": 0,
             "parse_errors_total": 0,
             "reconnects_total": 0,
             "gaps_detected_total": 0,
@@ -470,11 +510,29 @@ def serve_stream(host: str, port: int, stream, config: BinanceConfig) -> None:
 def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
     client = BinanceRestClient(config)
     base, quote = validate_btc_stable_symbol(args.symbol, config.stable_quotes)
+    probe = BinanceWSStream(
+        symbol=args.symbol,
+        interval=args.interval,
+        ws_base_url=args.ws_base_url or config.ws_base_url,
+        reconnect_delay_sec=max(0.01, float(getattr(args, "ws_reconnect_sec", 1.0))),
+        stale_s=config.ws_stale_s if getattr(args, "ws_stale_s", None) is None else float(args.ws_stale_s),
+        gap_tolerance_s=config.ws_gap_tolerance_s
+        if getattr(args, "ws_gap_tolerance_s", None) is None
+        else float(args.ws_gap_tolerance_s),
+    )
+    first_status = probe.status()
+    second_status = probe.status()
 
     summary: dict[str, Any] = {
         "mode": args.mode,
         "symbol": args.symbol,
         "interval": args.interval,
+        "instance_id": probe.instance_id,
+        "status_seq_probe": {
+            "first": first_status.get("status_seq"),
+            "second": second_status.get("status_seq"),
+            "ok": int(second_status.get("status_seq", 0) or 0) > int(first_status.get("status_seq", 0) or 0),
+        },
         "policy": config.policy,
         "trading_pair": {"base": base, "quote": quote},
         "config": redact_mapping(
@@ -495,6 +553,10 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
             "rest_exchange_info": {"ok": False, "detail": ""},
             "ws_message": {"ok": False, "detail": ""},
             "ws_closed_kline": {"ok": False, "detail": "not_observed"},
+            "status_seq": {
+                "ok": int(second_status.get("status_seq", 0) or 0) > int(first_status.get("status_seq", 0) or 0),
+                "detail": f"{first_status.get('status_seq')}->{second_status.get('status_seq')}",
+            },
         },
     }
 

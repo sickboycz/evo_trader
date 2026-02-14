@@ -35,6 +35,24 @@ namespace EvoCivTrader.Presenters
             return "Liveness: " + wsState + " | Paper " + execState;
         }
 
+        public static string FormatFeedQualityPill(string feedQualityState)
+        {
+            string quality = string.IsNullOrWhiteSpace(feedQualityState) ? "UNKNOWN" : feedQualityState.Trim().ToUpperInvariant();
+            return "Feed: " + quality;
+        }
+
+        public static string FormatDegradedBanner(string feedQualityState, string lastMarketBarCloseTs, float? stalenessS)
+        {
+            if (!string.Equals(feedQualityState, "DEGRADED", System.StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+
+            string stale = stalenessS.HasValue ? stalenessS.Value.ToString("N1", CultureInfo.InvariantCulture) + "s" : "n/a";
+            string lastBar = string.IsNullOrWhiteSpace(lastMarketBarCloseTs) ? "n/a" : lastMarketBarCloseTs;
+            return "DATA DEGRADED - RISK CLAMP ACTIVE | Last bar " + lastBar + " | Staleness " + stale;
+        }
+
         public static string FormatFreezeBanner(bool executionFrozen, string frozenReason, string lastMarketBarCloseTs, float? stalenessS)
         {
             if (!executionFrozen)
@@ -67,6 +85,11 @@ namespace EvoCivTrader.Presenters
             }
 
             return string.Empty;
+        }
+
+        public static string FormatSidecarRestarts(int restartCount)
+        {
+            return "Sidecar restarts: " + restartCount.ToString(CultureInfo.InvariantCulture);
         }
 
         public static string FormatCostDrag(float feeDrag, float slippageDrag)

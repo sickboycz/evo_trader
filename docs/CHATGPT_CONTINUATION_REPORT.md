@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.5.0
+Version: 1.6.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `dd0399c`
-- Focus delivered: feed-aware execution freeze, stall watchdog, control-plane freeze fields, and Unity freeze banner for market-data-only operations
+- Baseline before this patch: `526edd8`
+- Focus delivered: degraded feed mode, sidecar heartbeat + restart detection, orchestration coupling, and chaos kill/freeze gate
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -37,7 +37,11 @@ Implications:
   - Self-check/status now include resolved trading pair details and symbol
   - Exit code 0 when market data is ready
   - `/status` includes WS liveness + `policy: market_data_only`
+  - `/status` now includes sidecar heartbeat fields:
+    - `instance_id`, `started_at_ts`, `status_seq`, `last_status_emit_ts`
+    - `gaps_detected_5m`, `bars_received_5m`, `feed_quality_state`
   - CLI `--symbol` now defaults to `TRADING_SYMBOL` and is policy-validated
+  - Self-check now includes `instance_id` and verifies `status_seq` increments
 
 ### Symbol policy module
 - `engine_py/policy/symbols.py` (+ `engine_py/policy/__init__.py`)
@@ -56,10 +60,17 @@ Implications:
   - `/status` now exposes:
     - `execution_frozen`
     - `frozen_reason`
+    - `feed_quality_state`
     - `ws_state`
     - `staleness_s`
     - `last_market_bar_close_ts`
     - `last_sim_bar_close_ts`
+  - `/status.binance` now exposes:
+    - `instance_id`
+    - `status_seq`
+    - `restart_count`
+    - `last_seen_wall_ts`
+    - `feed_quality_state`
   - `paper_execution_enabled=false` whenever execution is frozen
 
 ### Feed-aware engine hardening
@@ -68,12 +79,20 @@ Implications:
     - `execution_frozen`, `frozen_reason`
     - `last_sim_step_advanced_wall_ts`
     - `last_market_bar_close_ts`, `last_sim_bar_close_ts`
-    - `data_stale_incident_active`, `stall_incident_active`
+    - `data_stale_incident_active`, `data_degraded_incident_active`, `stall_incident_active`
+    - sidecar heartbeat memory:
+      - `binance_instance_id_last`, `binance_instance_started_at_last`
+      - `binance_status_seq_last`, `binance_last_seen_wall_ts`, `binance_restart_count`
 - `engine_py/core/simcore.py`
-  - `market_data_ready` semantics now require:
-    - WS state in configurable ready set (default `HEALTHY|DEGRADED`)
-    - `staleness_s <= WS_STALE_S`
-    - closed-kline close timestamp advancing within tolerance (`WS_GAP_TOLERANCE_S`)
+  - Feed quality state machine now supports `HEALTHY/DEGRADED/STALE/DOWN`
+  - `market_data_ready` requires `HEALTHY|DEGRADED` and advancing closed-bar timestamps
+  - DEGRADED mode behavior:
+    - stepping remains enabled
+    - exposure clamp via `DEGRADED_EXPOSURE_CAP` (default 0.25)
+    - trade budget factor via `DEGRADED_TRADE_BUDGET_FACTOR` (default 0.5)
+    - one-time `DATA_DEGRADED` and `DATA_HEALTHY` transition events
+  - Sidecar restart detection emits `SIDECAR_RESTARTED` when `instance_id` changes
+  - Heartbeat `status_seq` stall degrades/stales feed quality over configured windows
   - On stale feed:
     - freeze stepping, fills, fees/slippage application, and NAV market movement updates
     - emit one-time `DATA_STALE`, then `DATA_RECOVERED` once recovered
@@ -109,13 +128,14 @@ Implications:
 - `scripts/smoke_binance_self_check.sh`
   - Runs market-data-only self-check and uses configured `TRADING_SYMBOL` by default
 - `scripts/runtime_tests.py`, `scripts/runtime_chaos_tests.py`
-  - Assert new control-plane status fields and dynamic configured symbol
+  - Assert feed quality + heartbeat fields and dynamic configured symbol
+  - Chaos gate supports sidecar kill/restart assertion (`RUN_CHAOS_LIVE=1`)
 - `scripts/validate_runtime_config.py`
   - Enforces runtime policy consistency, including `BTC` vs stablecoin symbol constraint
 
 ### Unity/UX minimal updates
 - `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
-  - Added formatter helpers for freeze banner and last market bar timestamp
+  - Added formatter helpers for feed quality pill, degraded banner, freeze banner, last market bar timestamp, and sidecar restart count
 - `unity_client/Assets/Scripts/TraderHudPresenter.cs`
   - Default HUD text reflects market-data-only + local paper posture
 
@@ -126,6 +146,9 @@ Implications:
 - `tests/test_paper_execution_realism.py`
 - `tests/test_binance_sidecar.py` (self-check market-data-only semantics)
 - `tests/test_control_plane_state.py` (new status fields + stale/recovery incident behavior)
+- `tests/test_feed_state_machine.py`
+- `tests/test_engine_degraded_clamps.py`
+- `tests/test_sidecar_restart_detection.py`
 - `tests/test_feed_gate_freezes_step.py`
 - `tests/test_feed_recovery_resumes.py`
 - `tests/test_stall_watchdog.py`
@@ -149,6 +172,8 @@ make calibrate_exec
 make runtime_tests
 make runtime_chaos
 make verify_all
+# optional strict chaos kill/restart gate
+RUN_CHAOS_LIVE=1 make runtime_chaos
 ```
 
 ## 7) Remaining Work Candidates

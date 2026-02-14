@@ -84,6 +84,11 @@ def test_ws_stream_ingest_payload() -> None:
     bar = stream.next_bar()
     assert bar.symbol == "BTCUSDT"
     assert bar.close == 40050.0
+    status_one = stream.status()
+    status_two = stream.status()
+    assert isinstance(status_one["instance_id"], str)
+    assert status_two["status_seq"] == status_one["status_seq"] + 1
+    assert status_two["feed_quality_state"] in {"HEALTHY", "DEGRADED", "STALE", "DOWN"}
 
 
 def test_parse_ws_closed_flag_string_false_is_not_treated_as_closed() -> None:
@@ -145,3 +150,5 @@ def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:
     assert summary["market_data_ready"] is True
     assert summary["trade_ready"] is False
     assert summary["trade_ready_reason"] == "policy_market_data_only"
+    assert isinstance(summary["instance_id"], str)
+    assert summary["checks"]["status_seq"]["ok"] is True

@@ -15,6 +15,15 @@ from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
 from engine_py.execution.fill_models import ExecutionConfig, MarketBar, OrderIntent
 from engine_py.execution.router import ExecutionRouter, make_limit_intent
+from engine_py.feed_quality import (
+    FEED_QUALITY_DEGRADED,
+    FEED_QUALITY_DOWN,
+    FEED_QUALITY_HEALTHY,
+    FEED_QUALITY_STALE,
+    FeedQualityConfig,
+    classify_feed_quality,
+    worse_feed_quality,
+)
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
 
 
@@ -63,6 +72,11 @@ class Engine:
         ws_ready_states: set[str] | None = None,
         ws_stale_s: float | None = None,
         ws_gap_tolerance_s: float | None = None,
+        gap_hard_count_5m: int | None = None,
+        degraded_exposure_cap: float | None = None,
+        degraded_trade_budget_factor: float | None = None,
+        status_seq_stall_s: float | None = None,
+        status_seq_hard_stall_s: float | None = None,
         stall_s: float | None = None,
         ops_event_log_path: Path | None = None,
     ) -> None:
@@ -104,6 +118,25 @@ class Engine:
         self._ws_stale_s = float(os.environ.get("WS_STALE_S", "15")) if ws_stale_s is None else float(ws_stale_s)
         self._ws_gap_tolerance_s = (
             float(os.environ.get("WS_GAP_TOLERANCE_S", "70")) if ws_gap_tolerance_s is None else float(ws_gap_tolerance_s)
+        )
+        self._gap_hard_count_5m = int(os.environ.get("GAP_HARD_COUNT_5M", "3")) if gap_hard_count_5m is None else int(gap_hard_count_5m)
+        self._degraded_exposure_cap = (
+            float(os.environ.get("DEGRADED_EXPOSURE_CAP", "0.25"))
+            if degraded_exposure_cap is None
+            else float(degraded_exposure_cap)
+        )
+        self._degraded_trade_budget_factor = (
+            float(os.environ.get("DEGRADED_TRADE_BUDGET_FACTOR", "0.5"))
+            if degraded_trade_budget_factor is None
+            else float(degraded_trade_budget_factor)
+        )
+        self._status_seq_stall_s = (
+            float(os.environ.get("STATUS_SEQ_STALL_S", "5")) if status_seq_stall_s is None else float(status_seq_stall_s)
+        )
+        self._status_seq_hard_stall_s = (
+            float(os.environ.get("STATUS_SEQ_HARD_STALL_S", "15"))
+            if status_seq_hard_stall_s is None
+            else float(status_seq_hard_stall_s)
         )
         self._stall_s = float(os.environ.get("STALL_S", "30")) if stall_s is None else float(stall_s)
         self._ops_event_log_path = ops_event_log_path or Path(
@@ -164,6 +197,7 @@ class Engine:
             self.state.execution_frozen = True
             self.state.frozen_reason = "DATA_STALE"
             self.state.execution_enabled = False
+            self.state.binance_feed_quality_state = FEED_QUALITY_STALE
 
         self._append_event(
             {
@@ -285,6 +319,35 @@ class Engine:
             )
             self.state.data_stale_incident_active = False
 
+    def _handle_data_degraded_incident(self) -> None:
+        if self.state.data_degraded_incident_active:
+            return
+        self._emit_incident(
+            "DATA_DEGRADED",
+            {
+                "ws_state": self.state.binance_ws_state,
+                "feed_quality_state": self.state.binance_feed_quality_state,
+                "staleness_s": self.state.binance_staleness_s,
+                "gaps_detected_5m": self.state.binance_gaps_detected_5m,
+                "degraded_exposure_cap": self._degraded_exposure_cap,
+                "degraded_trade_budget_factor": self._degraded_trade_budget_factor,
+            },
+        )
+        self.state.data_degraded_incident_active = True
+
+    def _handle_data_healthy_incident(self) -> None:
+        if not self.state.data_degraded_incident_active:
+            return
+        self._emit_incident(
+            "DATA_HEALTHY",
+            {
+                "ws_state": self.state.binance_ws_state,
+                "feed_quality_state": self.state.binance_feed_quality_state,
+                "staleness_s": self.state.binance_staleness_s,
+            },
+        )
+        self.state.data_degraded_incident_active = False
+
     def _handle_stall_incident(self, now_wall_ts: float) -> None:
         if self.state.stall_incident_active:
             return
@@ -321,15 +384,36 @@ class Engine:
             return True
         return self._last_market_close_epoch > self._last_sim_stepped_market_close_epoch
 
-    def _market_data_ready_from_state(self, now_wall_ts: float) -> bool:
-        ws_ok = self.state.binance_ws_state in self._ws_ready_states
-        staleness_ok = self.state.binance_staleness_s is not None and self.state.binance_staleness_s <= self._ws_stale_s
+    def _feed_quality_from_state(self, now_wall_ts: float) -> str:
+        feed_quality_state = classify_feed_quality(
+            self.state.binance_staleness_s,
+            self.state.binance_gaps_detected_5m,
+            down=self.state.binance_ws_state == FEED_QUALITY_DOWN,
+            config=FeedQualityConfig(stale_s=self._ws_stale_s, gap_hard_count_5m=self._gap_hard_count_5m),
+        )
+        if self.state.binance_ws_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED, FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
+            feed_quality_state = worse_feed_quality(feed_quality_state, self.state.binance_ws_state)
+
         close_adv_ok = (
             self.state.last_market_bar_close_ts is not None
             and self._last_market_close_advanced_wall_ts > 0.0
             and (now_wall_ts - self._last_market_close_advanced_wall_ts) <= self._ws_gap_tolerance_s
         )
-        return ws_ok and staleness_ok and close_adv_ok
+        if feed_quality_state != FEED_QUALITY_DOWN and not close_adv_ok:
+            feed_quality_state = FEED_QUALITY_STALE
+
+        if (
+            feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
+            and self.state.binance_staleness_s is not None
+            and self.state.binance_staleness_s <= self._ws_stale_s
+            and self.state.binance_last_seen_wall_ts is not None
+        ):
+            seq_stall_age = max(0.0, now_wall_ts - self.state.binance_last_seen_wall_ts)
+            if seq_stall_age >= self._status_seq_hard_stall_s:
+                feed_quality_state = FEED_QUALITY_STALE
+            elif seq_stall_age >= self._status_seq_stall_s:
+                feed_quality_state = FEED_QUALITY_DEGRADED
+        return feed_quality_state
 
     def _poll_market_status(self) -> None:
         if self._market_status_provider is None:
@@ -359,6 +443,40 @@ class Engine:
         self.state.binance_staleness_s = self._float_or_none(status.get("staleness_s"))
         self.state.binance_reconnects_total = int(status.get("reconnects_total", 0) or 0)
         self.state.binance_gaps_detected_total = int(status.get("gaps_detected_total", 0) or 0)
+        self.state.binance_gaps_detected_5m = int(status.get("gaps_detected_5m", 0) or 0)
+
+        raw_instance_id = status.get("instance_id")
+        instance_id = raw_instance_id.strip() if isinstance(raw_instance_id, str) and raw_instance_id.strip() else None
+        raw_started_at_ts = status.get("started_at_ts")
+        started_at_ts = raw_started_at_ts.strip() if isinstance(raw_started_at_ts, str) and raw_started_at_ts.strip() else None
+        status_seq_raw = status.get("status_seq")
+        status_seq = int(status_seq_raw) if isinstance(status_seq_raw, (int, float)) else None
+        now_wall_ts = self._clock()
+
+        previous_instance_id = self.state.binance_instance_id_last
+        if instance_id and previous_instance_id and instance_id != previous_instance_id:
+            self.state.binance_restart_count += 1
+            self._emit_incident(
+                "SIDECAR_RESTARTED",
+                {
+                    "previous_instance_id": previous_instance_id,
+                    "instance_id": instance_id,
+                    "started_at_ts": started_at_ts,
+                    "restart_count": self.state.binance_restart_count,
+                },
+            )
+
+        if instance_id is not None:
+            self.state.binance_instance_id_last = instance_id
+        if started_at_ts is not None:
+            self.state.binance_instance_started_at_last = started_at_ts
+
+        previous_status_seq = self.state.binance_status_seq_last
+        if status_seq is not None:
+            if previous_status_seq is None or status_seq > previous_status_seq:
+                self.state.binance_last_seen_wall_ts = now_wall_ts
+            self.state.binance_status_seq_last = status_seq
+
         last_close = status.get("last_kline_close_ts")
         if isinstance(last_close, str):
             self.state.binance_last_kline_close_ts = last_close
@@ -372,15 +490,22 @@ class Engine:
             self.state.binance_last_kline_close_ts = None
             self.state.last_market_bar_close_ts = None
 
-        now_wall_ts = self._clock()
-        self.state.market_data_ready = self._market_data_ready_from_state(now_wall_ts)
+        self.state.binance_feed_quality_state = self._feed_quality_from_state(now_wall_ts)
+        self.state.market_data_ready = self.state.binance_feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
 
-        if not self.state.market_data_ready:
+        if self.state.binance_feed_quality_state in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
             self._handle_data_stale_incident()
+            self.state.data_degraded_incident_active = False
             if self._market_data_gate_enabled:
                 self._set_execution_frozen("DATA_STALE")
+        elif self.state.binance_feed_quality_state == FEED_QUALITY_DEGRADED:
+            self._handle_data_recovered_incident()
+            self._handle_data_degraded_incident()
+            if self._market_data_gate_enabled and self.state.frozen_reason == "DATA_STALE":
+                self._set_execution_frozen(None)
         else:
             self._handle_data_recovered_incident()
+            self._handle_data_healthy_incident()
             if self._market_data_gate_enabled and self.state.frozen_reason == "DATA_STALE":
                 self._set_execution_frozen(None)
 
@@ -467,11 +592,30 @@ class Engine:
         return {
             "frozen_reason": self.state.frozen_reason,
             "market_data_ready": self.state.market_data_ready,
+            "feed_quality_state": self.state.binance_feed_quality_state,
             "ws_state": self.state.binance_ws_state,
             "staleness_s": self.state.binance_staleness_s,
             "last_market_bar_close_ts": self.state.last_market_bar_close_ts,
             "last_sim_bar_close_ts": self.state.last_sim_bar_close_ts,
+            "binance_restart_count": self.state.binance_restart_count,
         }
+
+    def _degraded_trade_qty(self, base_qty: float) -> float:
+        if self.state.binance_feed_quality_state != FEED_QUALITY_DEGRADED:
+            return base_qty
+        factor = min(1.0, max(0.0, self._degraded_trade_budget_factor))
+        return max(0.0, base_qty * factor)
+
+    def _cap_qty_for_exposure(self, desired_sign: int, current_qty: float, decision_price: float, desired_qty: float) -> float:
+        if self.state.binance_feed_quality_state != FEED_QUALITY_DEGRADED:
+            return desired_qty
+        if decision_price <= 0:
+            return 0.0
+        max_abs_qty = max(0.0, (self.state.sim_nav * max(0.0, self._degraded_exposure_cap)) / decision_price)
+        target_qty = current_qty + (desired_sign * desired_qty)
+        capped_target = max(-max_abs_qty, min(max_abs_qty, target_qty))
+        capped_qty = abs(capped_target - current_qty)
+        return max(0.0, capped_qty)
 
     def tick_sim(self) -> dict:
         if self.state.paused:
@@ -480,14 +624,19 @@ class Engine:
         if self._market_data_gate_enabled:
             self._poll_market_status()
             now_wall_ts = self._clock()
-            self.state.market_data_ready = self._market_data_ready_from_state(now_wall_ts)
+            self.state.binance_feed_quality_state = self._feed_quality_from_state(now_wall_ts)
+            self.state.market_data_ready = self.state.binance_feed_quality_state in {FEED_QUALITY_HEALTHY, FEED_QUALITY_DEGRADED}
 
-            if not self.state.market_data_ready:
+            if self.state.binance_feed_quality_state in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
                 self._handle_data_stale_incident()
                 self._set_execution_frozen("DATA_STALE")
                 return {"type": "ENGINE_FROZEN", "ts": self._ts(), "step": self.state.step, "payload": self._frozen_payload()}
 
             self._handle_data_recovered_incident()
+            if self.state.binance_feed_quality_state == FEED_QUALITY_DEGRADED:
+                self._handle_data_degraded_incident()
+            elif self.state.binance_feed_quality_state == FEED_QUALITY_HEALTHY:
+                self._handle_data_healthy_incident()
             if self.state.frozen_reason == "DATA_STALE":
                 self._set_execution_frozen(None)
 
@@ -574,33 +723,51 @@ class Engine:
                         }
                     )
                 else:
-                    intent = OrderIntent(
-                        farm_id=self.state.farms[0].id,
-                        symbol=self._trading_symbol,
-                        side="BUY" if desired_sign > 0 else "SELL",
-                        qty=0.01,
-                        submitted_step=self.state.step,
-                        submitted_ts=self._ts(),
-                        order_type=self.router.config.exec_mode_default,
+                    base_qty = 0.01
+                    trade_budget_qty = self._degraded_trade_qty(base_qty)
+                    capped_qty = self._cap_qty_for_exposure(
+                        desired_sign=desired_sign,
+                        current_qty=current_qty,
+                        decision_price=max(self._last_bar.close, 1e-6),
+                        desired_qty=trade_budget_qty,
                     )
-                    intent = make_limit_intent(intent, self._last_bar, self.router.config)
-                    decision = self.router.submit(self.state, intent, decision_bar=self._last_bar)
-                    self._append_event(
-                        {
-                            "type": "FARM_TRADE_OPEN",
-                            "ts": self._ts(),
-                            "step": self.state.step,
-                            "payload": {
-                                "status": "accepted" if decision.accepted else "rejected",
-                                "reason": decision.reason,
-                                "symbol": intent.symbol,
-                                "side": intent.side,
-                                "qty": intent.qty,
-                                "order_type": intent.order_type,
-                                "limit_price": round(intent.limit_price, 6) if intent.limit_price is not None else None,
-                            },
-                        }
-                    )
+                    if capped_qty <= 1e-10:
+                        self._append_event(
+                            {
+                                "type": "FARM_TRADE_OPEN",
+                                "ts": self._ts(),
+                                "step": self.state.step,
+                                "payload": {"status": "rejected", "reason": "degraded_exposure_cap"},
+                            }
+                        )
+                    else:
+                        intent = OrderIntent(
+                            farm_id=self.state.farms[0].id,
+                            symbol=self._trading_symbol,
+                            side="BUY" if desired_sign > 0 else "SELL",
+                            qty=capped_qty,
+                            submitted_step=self.state.step,
+                            submitted_ts=self._ts(),
+                            order_type=self.router.config.exec_mode_default,
+                        )
+                        intent = make_limit_intent(intent, self._last_bar, self.router.config)
+                        decision = self.router.submit(self.state, intent, decision_bar=self._last_bar)
+                        self._append_event(
+                            {
+                                "type": "FARM_TRADE_OPEN",
+                                "ts": self._ts(),
+                                "step": self.state.step,
+                                "payload": {
+                                    "status": "accepted" if decision.accepted else "rejected",
+                                    "reason": decision.reason,
+                                    "symbol": intent.symbol,
+                                    "side": intent.side,
+                                    "qty": intent.qty,
+                                    "order_type": intent.order_type,
+                                    "limit_price": round(intent.limit_price, 6) if intent.limit_price is not None else None,
+                                },
+                            }
+                        )
 
         self._last_bar = bar
 

@@ -36,6 +36,15 @@ If Binance market data sidecar unhealthy:
 - freeze local paper execution (`paper_execution_enabled=false`)
 - keep simulation loop alive
 - emit DATA_STALE once per incident and DATA_RECOVERED on recovery
+If Binance feed is DEGRADED (not stale):
+- keep stepping enabled
+- enable degraded risk clamp in paper execution:
+  - exposure cap = `DEGRADED_EXPOSURE_CAP` (default 0.25)
+  - trade budget factor = `DEGRADED_TRADE_BUDGET_FACTOR` (default 0.5)
+- emit DATA_DEGRADED once per incident and DATA_HEALTHY on return to HEALTHY
+If Binance sidecar instance restarts:
+- detect via `instance_id` change from `/status`
+- increment restart counter and emit SIDECAR_RESTARTED once per restart
 If broker sidecar unhealthy:
 - keep broker execution disabled (broker path is out of scope in this cycle)
 If email digest missing:
