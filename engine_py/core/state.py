@@ -95,6 +95,10 @@ class EngineState:
     go_score_current: float = 0.0
     go_score_rolling_7d: float = 0.0
     go_score_components: dict[str, float] = field(default_factory=dict)
+    policy_current: dict[str, Any] = field(default_factory=dict)
+    policy_reasons: list[str] = field(default_factory=list)
+    policy_generation_index: int = 0
+    policy_derived_limits: dict[str, Any] = field(default_factory=dict)
     council_last_summary: str = ""
     council_last_day: str | None = None
     orders_today: int = 0

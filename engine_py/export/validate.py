@@ -141,6 +141,14 @@ def validate_artifact_dir(path: Path, schema_dir: Path = SCHEMA_DIR) -> None:
         council_dir = path / manifest["council_dir"]
         if not council_dir.exists() or not council_dir.is_dir():
             raise ValueError(f"manifest: missing optional artifact directory '{manifest['council_dir']}'")
+    if "policy_decisions_dir" in manifest:
+        policy_dir = path / manifest["policy_decisions_dir"]
+        if not policy_dir.exists() or not policy_dir.is_dir():
+            raise ValueError(f"manifest: missing optional artifact directory '{manifest['policy_decisions_dir']}'")
+        policy_schema = _load_schema(schema_dir, "policy_decision.schema.json")
+        for policy_path in sorted(policy_dir.glob("policy_decision_*.json")):
+            policy_payload = json.loads(policy_path.read_text(encoding="utf-8"))
+            _validate_with_schema(policy_payload, policy_schema, f"policy_decision {policy_path.name}")
 
     run_meta = json.loads(run_meta_path.read_text(encoding="utf-8"))
     _validate_with_schema(run_meta, _load_schema(schema_dir, "run_meta.schema.json"), "run_meta")

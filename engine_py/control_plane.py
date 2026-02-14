@@ -217,6 +217,7 @@ class ControlPlaneState:
         events = self._load_events()
         latest_tick = self._latest_of_type(events, "tick.close")
         latest_council = self._latest_of_type(events, "COUNCIL_DECISION")
+        latest_policy = self._latest_of_type(events, "POLICY_SET")
         mode = ops_state.get("mode", "replay")
         paused = bool(ops_state.get("paused", False))
         binance = self._binance_payload()
@@ -395,6 +396,8 @@ class ControlPlaneState:
         binance_payload["feed_quality_state"] = feed_quality_state
         tick_payload = latest_tick.get("payload", {}) if isinstance(latest_tick, dict) else {}
         council_payload = latest_council.get("payload", {}) if isinstance(latest_council, dict) else {}
+        policy_payload = latest_policy.get("payload", {}) if isinstance(latest_policy, dict) else {}
+        policy_vector = policy_payload.get("policy", {}) if isinstance(policy_payload, dict) else {}
 
         return {
             "mode": mode,
@@ -421,6 +424,18 @@ class ControlPlaneState:
             "fee_drag_today": tick_payload.get("fee_drag"),
             "slippage_drag_today": tick_payload.get("slippage_drag"),
             "council_summary": council_payload.get("summary", ""),
+            "policy_runtime": {
+                "tax_rate": policy_vector.get("tax_rate"),
+                "budget_research": policy_vector.get("budget_research"),
+                "budget_scouting": policy_vector.get("budget_scouting"),
+                "budget_enforcement": policy_vector.get("budget_enforcement"),
+                "budget_automation": policy_vector.get("budget_automation"),
+                "risk_aversion": policy_vector.get("risk_aversion"),
+                "venture_cap": policy_vector.get("venture_cap"),
+                "admission_strictness": policy_vector.get("admission_strictness"),
+                "split_tolerance": policy_vector.get("split_tolerance"),
+                "reasons": policy_payload.get("reasons", []),
+            },
             "binance": binance_payload,
             "policy": {
                 "venue_mode": self.venue_mode,

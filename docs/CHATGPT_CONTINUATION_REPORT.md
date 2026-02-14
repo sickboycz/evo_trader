@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 1.8.0
+Version: 1.9.0
 Date: 2026-02-14
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `d9cbc76`
-- Focus delivered: dual equity curves (NAV + Food), deterministic Go/No-Go score, and daily Council Lite minutes artifacts (offline/advisory)
+- Baseline before this patch: `d78588c`
+- Focus delivered: deterministic bounded policy engine, council policy suggestions (advisory-first), policy events, and policy decision artifacts/schema validation
 - Additional hardening delivered: enforced `BTC` vs stablecoin-only symbol policy across config, sidecar, engine, and runtime checks
 
 ## 2) Policy Locked In (This Cycle)
@@ -178,6 +178,39 @@ Implications:
     - `turnover_today`, `fee_drag_today`, `slippage_drag_today`
     - `council_summary`
 
+### Deterministic policy engine + council suggestions (v1.9.0)
+- `engine_py/policy/policy_engine.py`
+  - Added `PolicyVector`, `PolicyConfig`, `DerivedFarmLimits`
+  - Deterministic bounded `choose_policy(...)` with:
+    - constrained candidate generation
+    - utility + inertia scoring
+    - deterministic lexicographic tie-break
+  - Added exact risk-aversion-to-farm-limits mapping table (`rho=0..4`)
+- `engine_py/council/council_policy_suggest.py`
+  - Deterministic advisory policy suggestions from daily metrics/incidents
+  - Rule codes:
+    - `DD_BREACH`, `TURNOVER_HIGH`, `FEE_DRAG_HIGH`, `FOOD_SECURITY_LOW`, `DATA_DEGRADED`
+  - Suggestions clamped to per-generation max delta constraints
+- `engine_py/core/simcore.py`
+  - Generation-boundary policy update:
+    - computes recent metrics + ROI estimate state
+    - calls deterministic policy engine
+    - applies derived farm limits (exposure caps, core trades/day, hysteresis)
+  - Emits `POLICY_SET` events with reason text and full policy payload
+  - Persists policy snapshots:
+    - `policy_decision_YYYY-MM-DD_<gen>_policy_engine.json`
+    - `policy_decision_YYYY-MM-DD_<gen>_council.json`
+  - Council daily loop now writes bounded policy suggestions and advisory summary
+- `protocol/schemas/policy_decision.schema.json`
+  - Added schema for policy decision artifacts
+- `engine_py/export/validate.py` + `protocol/schemas/manifest.schema.json`
+  - Validator/manifest integration for `policy_decisions_dir`
+- `engine_py/control_plane.py`
+  - `/status.policy_runtime` added for UI-safe policy field display
+- `unity_client/Assets/Scripts/Presenters/HudPresenter.cs`
+  - Added plain-text policy formatting helpers:
+    - tax, budget split, risk posture, venture cap, reason bullets
+
 ### Local paper execution realism
 - `engine_py/execution/fill_models.py`
   - Deterministic fill model with fees/slippage/latency/limit behavior
@@ -212,6 +245,7 @@ Implications:
     - Go Score availability
     - daily council minutes artifacts for two consecutive days
   - Chaos gate supports sidecar kill/restart assertion (`RUN_CHAOS_LIVE=1`)
+  - Runtime status check now includes policy runtime fields
 - `scripts/validate_runtime_config.py`
   - Enforces runtime policy consistency, including `BTC` vs stablecoin symbol constraint
 
@@ -252,6 +286,11 @@ Implications:
 - `tests/test_dual_curves_computation.py`
 - `tests/test_go_score_math.py`
 - `tests/test_council_daily_trigger.py`
+- `tests/test_policy_bounds.py`
+- `tests/test_policy_determinism.py`
+- `tests/test_farm_limits_mapping.py`
+- `tests/test_council_suggestions_bounded.py`
+- `tests/test_policy_event_written.py`
 - Existing suites remain green
 
 ## 5) Docs Updated
@@ -264,6 +303,8 @@ Implications:
 - `docs/ops/DISCORD_OPERATIONS.md`
 - `docs/ops/EXECUTION_CALIBRATION.md`
 - `docs/ops/MODE_SWITCH.md`
+- `docs/AI_POLICY_SYSTEM.md`
+- `docs/ops/COUNCIL.md`
 
 ## 6) Verified Commands (current pass)
 ```bash

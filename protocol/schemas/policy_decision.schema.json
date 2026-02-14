@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PolicyDecision",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "source",
+    "ts",
+    "sim_day",
+    "generation_index",
+    "advisory_only",
+    "applied",
+    "reasons",
+    "summary",
+    "previous_policy",
+    "selected_policy",
+    "derived_farm_limits"
+  ],
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0.0"},
+    "source": {"type": "string", "enum": ["policy_engine", "council_suggestion"]},
+    "ts": {"type": "string", "format": "date-time"},
+    "sim_day": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+    "generation_index": {"type": "integer", "minimum": 0},
+    "advisory_only": {"type": "boolean"},
+    "applied": {"type": "boolean"},
+    "reasons": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "metrics": {"type": "object"},
+    "roi_estimates": {"type": "object"},
+    "previous_policy": {"$ref": "#/$defs/policyVector"},
+    "selected_policy": {"$ref": "#/$defs/policyVector"},
+    "derived_farm_limits": {"$ref": "#/$defs/derivedFarmLimits"}
+  },
+  "$defs": {
+    "policyVector": {
+      "type": "object",
+      "required": [
+        "tax_rate",
+        "budget_research",
+        "budget_scouting",
+        "budget_enforcement",
+        "budget_automation",
+        "risk_aversion",
+        "venture_cap",
+        "admission_strictness",
+        "split_tolerance"
+      ],
+      "properties": {
+        "tax_rate": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "budget_research": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "budget_scouting": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "budget_enforcement": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "budget_automation": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "risk_aversion": {"type": "integer", "minimum": 0, "maximum": 4},
+        "venture_cap": {"type": "number", "enum": [0.02, 0.05, 0.08]},
+        "admission_strictness": {"type": "number", "enum": [0.3, 0.45, 0.6, 0.75]},
+        "split_tolerance": {"type": "number", "enum": [0.0, 0.25, 0.5, 0.75, 1.0]}
+      },
+      "allOf": [
+        {
+          "properties": {
+            "budget_research": {"type": "number"},
+            "budget_scouting": {"type": "number"},
+            "budget_enforcement": {"type": "number"},
+            "budget_automation": {"type": "number"}
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "derivedFarmLimits": {
+      "type": "object",
+      "required": ["core_cap", "adaptive_cap", "venture_cap", "core_trades", "hysteresis"],
+      "properties": {
+        "core_cap": {"type": "number", "minimum": 0.0},
+        "adaptive_cap": {"type": "number", "minimum": 0.0},
+        "venture_cap": {"type": "number", "minimum": 0.0},
+        "core_trades": {"type": "integer", "minimum": 0},
+        "hysteresis": {"type": "number", "minimum": 0.0}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

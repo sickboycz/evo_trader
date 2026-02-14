@@ -37,7 +37,7 @@ def test_council_daily_trigger_once_per_day_with_bounded_decisions(tmp_path: Pat
 
     data = json.loads(json_day1.read_text(encoding="utf-8"))
     assert data["advisory_only"] is True
-    assert 0.02 <= float(data["venture_weight_to"]) <= 0.08
-    assert int(data["budget_recommendation"]["CORE_BTC"]) <= 4
-    assert int(data["budget_recommendation"]["ADAPTIVE"]) <= 6
-    assert int(data["budget_recommendation"]["VENTURE"]) <= 10
+    assert "summary" in data and isinstance(data["summary"], str)
+    suggested = data["suggested_policy"]
+    assert 0.02 <= float(suggested["venture_cap"]) <= 0.08
+    assert 0 <= int(suggested["risk_aversion"]) <= 4

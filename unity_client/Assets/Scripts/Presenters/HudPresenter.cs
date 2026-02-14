@@ -187,5 +187,55 @@ namespace EvoCivTrader.Presenters
             string safe = string.IsNullOrWhiteSpace(summary) ? "No council summary yet." : summary;
             return "Council: " + safe;
         }
+
+        public static string FormatPolicyTaxRate(float taxRate)
+        {
+            return "Tax rate: " + taxRate.ToString("P1", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatPolicyBudgets(float research, float scouting, float enforcement, float automation)
+        {
+            return "Budgets: Research "
+                + research.ToString("P0", CultureInfo.InvariantCulture)
+                + ", Scouting "
+                + scouting.ToString("P0", CultureInfo.InvariantCulture)
+                + ", Enforcement "
+                + enforcement.ToString("P0", CultureInfo.InvariantCulture)
+                + ", Automation "
+                + automation.ToString("P0", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatPolicyRiskPosture(int riskAversion)
+        {
+            string posture = "Balanced";
+            if (riskAversion <= 1)
+            {
+                posture = "Growth";
+            }
+            else if (riskAversion >= 3)
+            {
+                posture = "Defensive";
+            }
+            return "Risk posture: rho=" + riskAversion.ToString(CultureInfo.InvariantCulture) + " (" + posture + ")";
+        }
+
+        public static string FormatPolicyVentureCap(float ventureCap)
+        {
+            return "Venture cap: " + ventureCap.ToString("P0", CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatPolicyReasonBullets(string[] reasonLines)
+        {
+            if (reasonLines == null || reasonLines.Length == 0)
+            {
+                return "Policy reasons:\n- No change";
+            }
+            string output = "Policy reasons:";
+            for (int i = 0; i < reasonLines.Length; i++)
+            {
+                output += "\n- " + reasonLines[i];
+            }
+            return output;
+        }
     }
 }

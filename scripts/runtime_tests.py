@@ -76,6 +76,8 @@ def main() -> int:
         assert "paper_execution_enabled" in status
         assert "broker_execution_ready" in status
         assert "live_trading_enabled" in status
+        assert "policy_runtime" in status
+        assert "risk_aversion" in status["policy_runtime"]
         assert "instance_id" in status["binance"]
         assert "status_seq" in status["binance"]
         assert "restart_count" in status["binance"]

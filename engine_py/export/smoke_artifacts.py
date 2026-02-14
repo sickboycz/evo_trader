@@ -111,6 +111,7 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
     frames_path = output_dir / "frames.csv"
     minutes_path = output_dir / "council_minutes.md"
     council_dir = output_dir / "council"
+    policy_decisions_dir = output_dir / "policy_decisions"
     metrics_step_path = output_dir / "metrics_step.csv"
     metrics_day_path = output_dir / "metrics_day.csv"
     drift_path = output_dir / "drift_report.json"
@@ -154,6 +155,7 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         "snapshot_file": snapshot_path.name,
         "council_minutes_file": minutes_path.name,
         "council_dir": council_dir.name,
+        "policy_decisions_dir": policy_decisions_dir.name,
         "drift_report_file": drift_path.name,
         "digest_file": digest_path.name,
         "metrics_step_file": metrics_step_path.name,

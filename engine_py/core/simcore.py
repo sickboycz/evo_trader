@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from engine_py.core.state import EngineState, Family, Farm, Holding, JobsOutput, Settlement, StateNode
+from engine_py.council.council_policy_suggest import suggest_policy_adjustment
 from engine_py.council.council import CouncilEngine
 from engine_py.council.rag_store import RAGStore
 from engine_py.execution.fill_models import ExecutionConfig, MarketBar, OrderIntent
@@ -36,9 +37,18 @@ from engine_py.feed_quality import (
     classify_feed_quality,
     worse_feed_quality,
 )
+from engine_py.policy.policy_engine import (
+    PolicyConfig,
+    PolicyVector,
+    apply_delta_constraints,
+    choose_policy,
+    derived_farm_limits_for_risk,
+    policy_reasons_to_english,
+)
 from engine_py.policy.symbols import parse_stable_quotes, validate_btc_stable_symbol
 from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, volatility
 from engine_py.scoring.state_score import GoScoreInputs, compute_go_score
+from jsonschema import Draft202012Validator, FormatChecker
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +178,7 @@ class Engine:
             if farm_hysteresis_delta is None
             else float(farm_hysteresis_delta)
         )
+        self._farm_hysteresis_explicit = farm_hysteresis_delta is not None
         self._farm_confirm_steps = int(os.environ.get("CONFIRM_STEPS", "5")) if farm_confirm_steps is None else int(farm_confirm_steps)
         self._cooldown_min = int(os.environ.get("COOLDOWN_MIN", "10")) if cooldown_min is None else int(cooldown_min)
         self._venture_cap = float(os.environ.get("VENTURE_CAP", "0.08"))
@@ -190,9 +201,19 @@ class Engine:
         self._metrics_step_path: Path | None = None
         self._metrics_day_path: Path | None = None
         self._council_dir: Path | None = None
+        self._policy_decisions_dir: Path | None = None
         self._daily_nav_closes: list[tuple[str, float]] = []
         self._daily_go_scores: list[tuple[str, float]] = []
         self._go_score_safe_ranges = self._load_go_score_safe_ranges()
+        self._policy_schema: dict[str, Any] | None = self._load_policy_schema()
+        self._policy_config = PolicyConfig()
+        self._policy_generation_index = 0
+        self._policy_current = self._policy_config.default_policy()
+        self._policy_reason_codes: list[str] = ["BOOTSTRAP"]
+        self._farm_exposure_caps = {"CORE_BTC": 1.0, "ADAPTIVE": 1.0, "VENTURE": 1.0}
+        self._roi_means = {"mu_R": 0.15, "mu_S": 0.12, "mu_E": 0.10, "mu_A": 0.08}
+        self._roi_sigmas = {"sigma_R": 0.10, "sigma_S": 0.10, "sigma_E": 0.10, "sigma_A": 0.10}
+        self._roi_kappa_u = 0.35
         self._last_market_close_epoch: float | None = None
         self._last_market_close_advanced_wall_ts = 0.0
         self._last_sim_stepped_market_close_epoch: float | None = None
@@ -213,6 +234,7 @@ class Engine:
             "ADAPTIVE": int(os.environ.get("ADAPTIVE_TRADES_PER_DAY", "6")),
             "VENTURE": int(os.environ.get("VENTURE_TRADES_PER_DAY", "10")),
         }
+        self._core_trades_budget_explicit = "CORE_TRADES_PER_DAY" in os.environ
         self._farm_min_hold_min = {
             "CORE_BTC": int(os.environ.get("CORE_MIN_HOLD_MIN", "60")),
             "ADAPTIVE": int(os.environ.get("ADAPTIVE_MIN_HOLD_MIN", "30")),
@@ -266,6 +288,11 @@ class Engine:
             "low_turnover": 0.5,
             "robustness": 0.5,
         }
+        init_derived = self._apply_policy_runtime(self._policy_current)
+        self.state.policy_current = self._policy_current.to_dict()
+        self.state.policy_reasons = list(self._policy_reason_codes)
+        self.state.policy_generation_index = 0
+        self.state.policy_derived_limits = dict(init_derived)
         if self.state.venue_mode == "market_data_only" and self.state.execution_mode != "local_paper":
             raise ValueError("EXECUTION_MODE must be local_paper when VENUE_MODE=market_data_only")
         if self.state.live_trading_enabled:
@@ -322,6 +349,8 @@ class Engine:
                     "farm_daily_budgets": dict(self._farm_daily_budgets),
                     "farm_confirm_steps": self._farm_confirm_steps,
                     "farm_hysteresis_delta": self._farm_hysteresis_delta,
+                    "policy_vector": self._policy_current.to_dict(),
+                    "policy_derived_limits": dict(self.state.policy_derived_limits),
                 },
             }
         )
@@ -358,12 +387,24 @@ class Engine:
                     continue
         return out
 
+    @staticmethod
+    def _load_policy_schema() -> dict[str, Any] | None:
+        schema_path = Path("protocol/schemas/policy_decision.schema.json")
+        if not schema_path.exists():
+            return None
+        try:
+            return json.loads(schema_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
     def _init_artifact_outputs(self) -> None:
         if self._artifact_dir is None:
             return
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
         self._council_dir = self._artifact_dir / "council"
         self._council_dir.mkdir(parents=True, exist_ok=True)
+        self._policy_decisions_dir = self._artifact_dir / "policy_decisions"
+        self._policy_decisions_dir.mkdir(parents=True, exist_ok=True)
         self._metrics_step_path = self._artifact_dir / "metrics_step.csv"
         self._metrics_day_path = self._artifact_dir / "metrics_day.csv"
         self._write_csv_header(
@@ -404,6 +445,7 @@ class Engine:
                 "slippage_drag",
                 "nav_close",
                 "food_close",
+                "food_security_index",
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
@@ -934,7 +976,8 @@ class Engine:
             "VENTURE": min(0.30, max(0.03, farm.weight_target + 0.05)),
         }
         magnitude = magnitude_by_farm.get(farm.farm_type, 0.10)
-        return desired_sign * magnitude
+        cap = max(0.0, float(self._farm_exposure_caps.get(farm.farm_type, 1.0)))
+        return desired_sign * min(magnitude, cap)
 
     def _emit_gate_block_event(self, farm: Farm, reason: str, target_exposure: float) -> None:
         if reason not in {REASON_MIN_HOLD_ACTIVE, REASON_COOLDOWN_ACTIVE, REASON_EXEC_FROZEN, REASON_DATA_DEGRADED_CLAMP}:
@@ -1313,6 +1356,7 @@ class Engine:
             "slippage_drag": round(day_slip / max(nav_close, 1.0), 8),
             "nav_close": round(nav_close, 6),
             "food_close": round(food_close, 6),
+            "food_security_index": round(self.state.food_security_index, 8),
             **incidents,
         }
         self._append_csv_row(
@@ -1332,6 +1376,7 @@ class Engine:
                 "slippage_drag",
                 "nav_close",
                 "food_close",
+                "food_security_index",
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
@@ -1351,6 +1396,7 @@ class Engine:
                 "slippage_drag",
                 "nav_close",
                 "food_close",
+                "food_security_index",
                 "data_degraded_count",
                 "data_stale_count",
                 "venture_quarantined_count",
@@ -1365,6 +1411,199 @@ class Engine:
         json_path = self._council_dir / f"minutes_{day}.json"
         md_path.write_text(minutes_md, encoding="utf-8")
         json_path.write_text(json.dumps(minutes_json, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+    def _validate_policy_decision_payload(self, payload: dict[str, Any]) -> None:
+        if self._policy_schema is None:
+            return
+        validator = Draft202012Validator(self._policy_schema, format_checker=FormatChecker())
+        errors = sorted(validator.iter_errors(payload), key=lambda err: list(err.path))
+        if errors:
+            raise ValueError(f"invalid policy_decision payload: {errors[0].message}")
+
+    def _write_policy_decision_artifact(
+        self,
+        sim_day: str,
+        generation_index: int,
+        payload: dict[str, Any],
+        source_suffix: str | None = None,
+    ) -> None:
+        if self._policy_decisions_dir is None:
+            return
+        self._validate_policy_decision_payload(payload)
+        suffix = ""
+        if isinstance(source_suffix, str) and source_suffix.strip():
+            suffix = f"_{source_suffix.strip().lower()}"
+        path = self._policy_decisions_dir / f"policy_decision_{sim_day}_{generation_index:04d}{suffix}.json"
+        path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+    def _recent_tick_events(self, window: int = 240) -> list[dict[str, Any]]:
+        ticks = [evt for evt in self.state.events if evt.get("type") == "tick.close"]
+        return ticks[-window:]
+
+    def _recent_metrics_for_policy(self) -> dict[str, float]:
+        ticks = self._recent_tick_events(window=max(16, self.config.generation_interval_minutes * 2))
+        nav_curve = [float(evt.get("payload", {}).get("sim_nav", self.state.nav_total)) for evt in ticks]
+        if not nav_curve:
+            nav_curve = [self.state.nav_total]
+        returns = self._returns_from_curve(nav_curve)
+        gm = 0.0 if len(nav_curve) < 2 else (nav_curve[-1] / max(nav_curve[0], 1e-9)) - 1.0
+        food_security = float(self.state.food_security_index)
+        return {
+            "gm": float(gm),
+            "volatility": float(volatility(returns)),
+            "mdd": float(max_drawdown(nav_curve)),
+            "turnover": float(self.state.trades_today),
+            "fee_drag": float(self.state.total_fees_paid / max(self.state.nav_total, 1.0)),
+            "slippage_drag": float(self.state.total_slippage_paid / max(self.state.nav_total, 1.0)),
+            "food_security_index": food_security,
+            "data_degraded_count": float(len([evt for evt in self.state.events[-500:] if evt.get("type") == "DATA_DEGRADED"])),
+        }
+
+    def _roi_estimates_payload(self) -> dict[str, float]:
+        payload = {
+            "mu_R": float(self._roi_means["mu_R"]),
+            "mu_S": float(self._roi_means["mu_S"]),
+            "mu_E": float(self._roi_means["mu_E"]),
+            "mu_A": float(self._roi_means["mu_A"]),
+            "sigma_R": float(self._roi_sigmas["sigma_R"]),
+            "sigma_S": float(self._roi_sigmas["sigma_S"]),
+            "sigma_E": float(self._roi_sigmas["sigma_E"]),
+            "sigma_A": float(self._roi_sigmas["sigma_A"]),
+            "kappa_u": float(self._roi_kappa_u),
+        }
+        return {key: round(value, 8) for key, value in payload.items()}
+
+    def _update_roi_estimates(self, daily_metrics: dict[str, Any]) -> None:
+        obs = {
+            "mu_R": max(0.0, float(daily_metrics.get("go_score_current", 0.0)) / 100.0),
+            "mu_S": max(0.0, 1.0 - float(daily_metrics.get("max_drawdown", 0.0))),
+            "mu_E": max(0.0, 1.0 - float(daily_metrics.get("turnover_trades_per_day", 0.0)) / 20.0),
+            "mu_A": max(0.0, 1.0 - float(daily_metrics.get("fee_drag", 0.0) + daily_metrics.get("slippage_drag", 0.0))),
+        }
+        for key, observed in obs.items():
+            prev = float(self._roi_means[key])
+            updated = 0.85 * prev + 0.15 * observed
+            self._roi_means[key] = round(updated, 8)
+            sigma_key = key.replace("mu_", "sigma_")
+            sigma_prev = float(self._roi_sigmas[sigma_key])
+            sigma_updated = max(0.01, (0.90 * sigma_prev) + (0.10 * abs(observed - updated)))
+            self._roi_sigmas[sigma_key] = round(sigma_updated, 8)
+
+    def _apply_policy_runtime(self, policy: PolicyVector) -> dict[str, Any]:
+        derived = derived_farm_limits_for_risk(policy.risk_aversion)
+        self._policy_current = policy
+        self._venture_cap = float(policy.venture_cap)
+        if not self._farm_hysteresis_explicit:
+            self._farm_hysteresis_delta = float(derived.hysteresis)
+        self._farm_exposure_caps = {
+            "CORE_BTC": float(derived.core_cap),
+            "ADAPTIVE": float(derived.adaptive_cap),
+            "VENTURE": float(derived.venture_cap),
+        }
+        target_core_budget = int(derived.core_trades)
+        if self._core_trades_budget_explicit:
+            target_core_budget = min(target_core_budget, int(self._farm_daily_budgets["CORE_BTC"]))
+        self._farm_daily_budgets["CORE_BTC"] = target_core_budget
+        core_farm = next((farm for farm in self.state.farms if farm.farm_type == "CORE_BTC"), None)
+        if core_farm is not None:
+            core_farm.daily_trade_budget = int(target_core_budget)
+            core_farm.budget_remaining = min(int(core_farm.budget_remaining), int(target_core_budget))
+        core = float(self._base_farm_weights.get("CORE_BTC", 0.80))
+        adaptive = float(self._base_farm_weights.get("ADAPTIVE", 0.15))
+        venture = min(float(policy.venture_cap), float(self._base_farm_weights.get("VENTURE", 0.05)))
+        self._base_farm_weights = self._normalize_farm_weights(core, adaptive, venture)
+        if not self.state.venture_quarantine_active:
+            self._apply_runtime_farm_weights(dict(self._base_farm_weights), venture_quarantined=False)
+        self.state.policy_current = policy.to_dict()
+        self.state.policy_derived_limits = derived.to_dict()
+        return derived.to_dict()
+
+    def _policy_set_payload(
+        self,
+        *,
+        source: str,
+        previous_policy: PolicyVector,
+        selected_policy: PolicyVector,
+        derived_limits: dict[str, Any],
+        reasons: list[str],
+        sim_day: str,
+        advisory_only: bool,
+        applied: bool,
+        metrics: dict[str, Any],
+        roi_estimates: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0.0",
+            "source": source,
+            "ts": self._ts(),
+            "sim_day": sim_day,
+            "generation_index": int(self._policy_generation_index),
+            "advisory_only": bool(advisory_only),
+            "applied": bool(applied),
+            "summary": (
+                "Policy set to "
+                f"risk_aversion={selected_policy.risk_aversion}, "
+                f"venture_cap={selected_policy.venture_cap:.2%}, "
+                f"tax_rate={selected_policy.tax_rate:.2%}"
+            ),
+            "reasons": list(reasons) if reasons else ["NO_CHANGE"],
+            "metrics": dict(metrics),
+            "roi_estimates": dict(roi_estimates),
+            "previous_policy": previous_policy.to_dict(),
+            "selected_policy": selected_policy.to_dict(),
+            "derived_farm_limits": dict(derived_limits),
+        }
+
+    def _run_generation_policy_update(self) -> dict[str, Any]:
+        previous = self._policy_current
+        metrics = self._recent_metrics_for_policy()
+        roi_estimates = self._roi_estimates_payload()
+        selected, reasons = choose_policy(
+            prev_policy=previous,
+            recent_metrics=metrics,
+            roi_estimates=roi_estimates,
+            personality_bias=None,
+            config=self._policy_config,
+        )
+        selected = apply_delta_constraints(previous, selected, self._policy_config)
+        self._policy_generation_index += 1
+        self.state.policy_generation_index = int(self._policy_generation_index)
+        self.state.policy_reasons = list(reasons)
+        derived_limits = self._apply_policy_runtime(selected)
+        reason_text = policy_reasons_to_english(reasons)
+        policy_payload = self._policy_set_payload(
+            source="policy_engine",
+            previous_policy=previous,
+            selected_policy=selected,
+            derived_limits=derived_limits,
+            reasons=reasons,
+            sim_day=self._current_sim_day(),
+            advisory_only=False,
+            applied=True,
+            metrics=metrics,
+            roi_estimates=roi_estimates,
+        )
+        self._write_policy_decision_artifact(
+            self._current_sim_day(),
+            self._policy_generation_index,
+            policy_payload,
+            source_suffix="policy_engine",
+        )
+        self._append_event(
+            {
+                "type": "POLICY_SET",
+                "ts": self._ts(),
+                "step": self.state.step,
+                "payload": {
+                    "sim_day": self._current_sim_day(),
+                    "generation_index": self._policy_generation_index,
+                    "policy": selected.to_dict(),
+                    "derived_farm_limits": derived_limits,
+                    "reasons": reason_text,
+                },
+            }
+        )
+        return policy_payload
 
     def _record_step_advanced(self, now_wall_ts: float) -> None:
         self.state.last_sim_step_advanced_wall_ts = now_wall_ts if self._market_data_gate_enabled else float(self.state.step)
@@ -1518,6 +1757,7 @@ class Engine:
         self.state.jobs.risk_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
         self.state.jobs.ops_output = round(self.rng_generation.uniform(0.2, 0.9), 6)
         self._advance_quarantine_generation()
+        policy_payload = self._run_generation_policy_update()
 
         event = {
             "type": "GENERATION_TICK",
@@ -1529,9 +1769,13 @@ class Engine:
                 "ops_output": self.state.jobs.ops_output,
                 "venture_quarantine_active": self.state.venture_quarantine_active,
                 "venture_quarantine_generations_remaining": self.state.venture_quarantine_generations_remaining,
+                "policy_generation_index": self._policy_generation_index,
+                "policy_risk_aversion": self._policy_current.risk_aversion,
+                "policy_venture_cap": self._policy_current.venture_cap,
             },
         }
         self._append_event(event)
+        _ = policy_payload
         return event
 
     def tick_council_daily(self, closed_day: str | None = None) -> list[dict]:
@@ -1540,54 +1784,99 @@ class Engine:
             return []
 
         metrics = self._day_metrics_payload(day)
-        current_policy = {
-            "risk_aversion_step": 5,
-            "venture_weight": self._farm_weights.get("VENTURE", 0.05),
-            "core_budget": self._farm_daily_budgets.get("CORE_BTC", 4),
-            "adaptive_budget": self._farm_daily_budgets.get("ADAPTIVE", 6),
-            "venture_budget": self._farm_daily_budgets.get("VENTURE", 10),
-        }
-        incidents = {
-            "data_degraded_count": int(metrics.get("data_degraded_count", 0)),
-            "data_stale_count": int(metrics.get("data_stale_count", 0)),
-            "venture_quarantined_count": int(metrics.get("venture_quarantined_count", 0)),
-        }
-        events, minutes_md, minutes_json, _decision = self.council.daily_meeting_lite(
-            step=self.state.step,
-            ts=self._ts(),
-            day=day,
-            metrics=metrics,
-            incidents=incidents,
-            current_policy=current_policy,
-            autopilot=self._council_autopilot,
+        self._update_roi_estimates(metrics)
+        previous_policy = self._policy_current
+        suggestion = suggest_policy_adjustment(
+            prev_policy=previous_policy,
+            yesterday_metrics=metrics,
+            policy_config=self._policy_config,
         )
-        for event in events:
-            self._append_event(event)
+        reason_codes = list(suggestion.reasons)
+        selected_policy = suggestion.suggested_policy if self._council_autopilot else previous_policy
+        selected_policy = apply_delta_constraints(previous_policy, selected_policy, self._policy_config)
+        applied = bool(self._council_autopilot)
+        if applied:
+            derived_limits = self._apply_policy_runtime(selected_policy)
+            self.state.policy_reasons = list(reason_codes)
+        else:
+            derived_limits = derived_farm_limits_for_risk(previous_policy.risk_aversion).to_dict()
 
-        if self._council_autopilot:
-            budget = minutes_json.get("budget_recommendation", {})
-            self._farm_daily_budgets["CORE_BTC"] = min(self._farm_daily_budgets["CORE_BTC"], int(budget.get("CORE_BTC", self._farm_daily_budgets["CORE_BTC"])))
-            self._farm_daily_budgets["ADAPTIVE"] = min(
-                self._farm_daily_budgets["ADAPTIVE"], int(budget.get("ADAPTIVE", self._farm_daily_budgets["ADAPTIVE"]))
-            )
-            self._farm_daily_budgets["VENTURE"] = min(self._farm_daily_budgets["VENTURE"], int(budget.get("VENTURE", self._farm_daily_budgets["VENTURE"])))
-            venture_to = float(minutes_json.get("venture_weight_to", self._farm_weights.get("VENTURE", 0.05)))
-            venture_to = max(0.02, min(0.08, venture_to))
-            self._base_farm_weights = self._normalize_farm_weights(
-                self._base_farm_weights.get("CORE_BTC", 0.80),
-                self._base_farm_weights.get("ADAPTIVE", 0.15),
-                venture_to,
-            )
-            self._apply_runtime_farm_weights(dict(self._base_farm_weights), venture_quarantined=self.state.venture_quarantine_active)
+        reason_text = policy_reasons_to_english(reason_codes)
+        council_payload = self._policy_set_payload(
+            source="council_suggestion",
+            previous_policy=previous_policy,
+            selected_policy=selected_policy,
+            derived_limits=derived_limits,
+            reasons=reason_codes,
+            sim_day=day,
+            advisory_only=not applied,
+            applied=applied,
+            metrics=metrics,
+            roi_estimates=self._roi_estimates_payload(),
+        )
+        council_payload["summary"] = suggestion.summary
+        self._write_policy_decision_artifact(
+            day,
+            self._policy_generation_index,
+            council_payload,
+            source_suffix="council",
+        )
 
-        self.state.council_last_summary = str(minutes_json.get("summary", ""))
+        meeting_event = {
+            "type": "COUNCIL_MEETING",
+            "ts": self._ts(),
+            "step": self.state.step,
+            "payload": {
+                "day": day,
+                "go_score_current": round(float(metrics.get("go_score_current", 0.0)), 4),
+                "max_drawdown": round(float(metrics.get("max_drawdown", 0.0)), 8),
+                "turnover_trades_per_day": round(float(metrics.get("turnover_trades_per_day", 0.0)), 8),
+                "advisory_only": not applied,
+                "reasons": reason_codes,
+            },
+        }
+        decision_event = {
+            "type": "COUNCIL_DECISION",
+            "ts": self._ts(),
+            "step": self.state.step,
+            "payload": {
+                "day": day,
+                "summary": suggestion.summary,
+                "advisory_only": not applied,
+                "applied": applied,
+                "reasons": reason_text,
+                "policy_generation_index": self._policy_generation_index,
+            },
+        }
+        self._append_event(meeting_event)
+        self._append_event(decision_event)
+
+        minutes_md = (
+            "# Council Minutes (Policy Advisory)\n\n"
+            f"- day: {day}\n"
+            f"- advisory_only: {not applied}\n"
+            f"- summary: {suggestion.summary}\n"
+            f"- reasons: {', '.join(reason_codes)}\n"
+        )
+        minutes_json = {
+            "day": day,
+            "summary": suggestion.summary,
+            "reasons": reason_codes,
+            "advisory_only": not applied,
+            "applied": applied,
+            "policy_generation_index": self._policy_generation_index,
+            "suggested_policy": suggestion.suggested_policy.to_dict(),
+            "selected_policy": selected_policy.to_dict(),
+            "derived_farm_limits": derived_limits,
+        }
+        self.state.council_last_summary = suggestion.summary
         self.state.council_last_day = day
         self._write_council_artifacts(day, minutes_md, minutes_json)
         self._last_council_closed_day = day
         self.state.day += 1
         self.state.orders_today = 0
         self.state.baseline_nav_today = self.state.sim_nav
-        return events
+        return [meeting_event, decision_event]
 
     def run_steps(self, steps: int) -> None:
         for _ in range(steps):
