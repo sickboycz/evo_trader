@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunManifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_meta_file",
+    "events_file",
+    "frames_file",
+    "lookups_file",
+    "snapshot_file",
+    "counts"
+  ],
+  "properties": {
+    "schema_version": {"type": "string", "minLength": 1},
+    "run_meta_file": {"type": "string", "minLength": 1},
+    "events_file": {"type": "string", "minLength": 1},
+    "frames_file": {"type": "string", "minLength": 1},
+    "lookups_file": {"type": "string", "minLength": 1},
+    "snapshot_file": {"type": "string", "minLength": 1},
+    "council_minutes_file": {"type": "string", "minLength": 1},
+    "drift_report_file": {"type": "string", "minLength": 1},
+    "digest_file": {"type": "string", "minLength": 1},
+    "counts": {
+      "type": "object",
+      "required": ["events", "frames"],
+      "properties": {
+        "events": {"type": "integer", "minimum": 0},
+        "frames": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

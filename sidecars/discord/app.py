@@ -1,0 +1,5 @@
+from sidecars.discord.bot import main
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

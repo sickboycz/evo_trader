@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReplaySnapshot",
+  "type": "object",
+  "required": ["seed", "ticks", "mode", "sim_nav", "food_reserve", "checksum"],
+  "properties": {
+    "seed": {"type": "integer"},
+    "ticks": {"type": "integer", "minimum": 1},
+    "mode": {"type": "string", "enum": ["replay", "paper", "live"]},
+    "sim_nav": {"type": "number"},
+    "food_reserve": {"type": "number"},
+    "checksum": {"type": "string"}
+  },
+  "additionalProperties": false
+}

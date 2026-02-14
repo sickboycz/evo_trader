@@ -1,0 +1,8 @@
+council:
+  daily_utc: "16:00"
+email_digest:
+  since: "24h"
+  out: "outputs/smoke_replay/digest.json"
+discord:
+  channel: "#council"
+  commands_enabled: true

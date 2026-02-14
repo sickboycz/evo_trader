@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class RiskRails:
+    max_exposure: float = 0.35
+    max_daily_loss_pct: float = 0.02
+    max_orders_per_day: int = 32
+
+
+@dataclass
+class Holding:
+    symbol: str
+    qty: float = 0.0
+    avg_price: float = 0.0
+
+
+@dataclass
+class Family:
+    id: str
+    name: str
+
+
+@dataclass
+class StateNode:
+    id: str
+    name: str
+    family_id: str
+
+
+@dataclass
+class Settlement:
+    village_id: str
+    town_id: str
+    city_id: str
+    state_id: str
+
+
+@dataclass
+class Farm:
+    id: str
+    name: str
+    state_id: str
+    farm_type: str
+    eth_unlocked: bool = False
+    holding: Holding = field(default_factory=lambda: Holding(symbol="USDT"))
+
+
+@dataclass
+class JobsOutput:
+    quant_output: float = 0.0
+    risk_output: float = 0.0
+    ops_output: float = 0.0
+
+
+@dataclass
+class EngineState:
+    run_id: str
+    mode: str
+    seed: int
+    step: int = 0
+    day: int = 0
+    sim_nav: float = 100_000.0
+    food_reserve: float = 5_000.0
+    orders_today: int = 0
+    baseline_nav_today: float = 100_000.0
+    paused: bool = False
+    rails: RiskRails = field(default_factory=RiskRails)
+    jobs: JobsOutput = field(default_factory=JobsOutput)
+    families: list[Family] = field(default_factory=list)
+    states: list[StateNode] = field(default_factory=list)
+    farms: list[Farm] = field(default_factory=list)
+    settlement: Settlement | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["events"] = list(self.events)
+        return payload
+
+    def snapshot_hash(self) -> str:
+        payload = self.to_dict()
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+
+    def get_farm(self, farm_id: str) -> Farm:
+        for farm in self.farms:
+            if farm.id == farm_id:
+                return farm
+        raise KeyError(f"unknown farm_id={farm_id}")
+
+    def to_frame_row(
+        self,
+        ts: str,
+        strategy_id: str,
+        project_id: str,
+        moodix_score: float,
+        risk_score: float,
+    ) -> dict[str, Any]:
+        farm = self.farms[0]
+        state = self.states[0]
+        family = self.families[0]
+        settlement = self.settlement
+        if settlement is None:
+            settlement = Settlement(
+                village_id="village_unknown",
+                town_id="town_unknown",
+                city_id="city_unknown",
+                state_id=state.id,
+            )
+
+        return {
+            "ts": ts,
+            "step": self.step,
+            "family_id": family.id,
+            "state_id": state.id,
+            "farm_id": farm.id,
+            "strategy_id": strategy_id,
+            "project_id": project_id,
+            "sim_nav": round(self.sim_nav, 2),
+            "food_reserve": round(self.food_reserve, 2),
+            "risk_score": round(risk_score, 6),
+            "moodix_score": round(moodix_score, 6),
+            "village_id": settlement.village_id,
+            "town_id": settlement.town_id,
+            "city_id": settlement.city_id,
+            "state_role": farm.farm_type,
+            "job_quant": round(self.jobs.quant_output, 6),
+            "job_risk": round(self.jobs.risk_output, 6),
+            "job_ops": round(self.jobs.ops_output, 6),
+        }

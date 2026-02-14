@@ -1,0 +1,17 @@
+flowchart TB
+  subgraph Minute
+    M1[Farm computes features up to t-1]
+    M2[Policy outputs x*]
+    M3[Hysteresis + budgets gate]
+    M4[Order intent -> Router]
+  end
+  subgraph Generation
+    G1[State sets policy sliders]
+    G2[Allocate labor/budgets]
+    G3[Promotion pipeline]
+  end
+  subgraph Daily
+    D1[Council meeting]
+    D2[RAG retrieval + digest]
+    D3[Go-live decision]
+  end
