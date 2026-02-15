@@ -9,6 +9,8 @@ from pathlib import Path
 def _required_files() -> list[Path]:
     return [
         Path("unity_client/Assets/Scenes/StatusDashboard.unity"),
+        Path("unity_client/ProjectSettings/ProjectVersion.txt"),
+        Path("unity_client/Assets/Tests/EditMode/PrefabReferenceValidationTests.cs"),
         Path("unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs"),
         Path("unity_client/Assets/Prefabs/StatusPanels/DriftPanel.prefab"),
         Path("unity_client/Assets/Prefabs/StatusPanels/FarmsPanel.prefab"),
@@ -16,7 +18,23 @@ def _required_files() -> list[Path]:
         Path("unity_client/Assets/Prefabs/StatusPanels/PolicyPanel.prefab"),
         Path("unity_client/Assets/Prefabs/StatusPanels/CalibrationPanel.prefab"),
         Path("unity_client/Assets/Prefabs/StatusPanels/StatusHud.prefab"),
+        Path("unity_client/Assets/Resources/status_samples/status_healthy.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_degraded.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_stale_frozen.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_drift_symbol_disabled.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_sidecar_restart.json"),
     ]
+
+
+def _validate_prefab_markers() -> list[str]:
+    failures: list[str] = []
+    for path in sorted(Path("unity_client/Assets/Prefabs/StatusPanels").glob("*.prefab")):
+        text = path.read_text(encoding="utf-8")
+        if "StatusPrefabMarker" not in text:
+            failures.append(f"{path}: missing StatusPrefabMarker")
+        if "v2.4" not in text:
+            failures.append(f"{path}: missing marker version v2.4")
+    return failures
 
 
 def _run_unity_batch(unity_exe: str) -> int:
@@ -45,6 +63,11 @@ def main() -> int:
     if missing:
         for path in missing:
             print(f"missing_unity_playmode_asset:{path}")
+        return 1
+    marker_failures = _validate_prefab_markers()
+    if marker_failures:
+        for failure in marker_failures:
+            print(f"invalid_unity_prefab:{failure}")
         return 1
 
     unity_exe = os.environ.get("UNITY_EXECUTABLE", "").strip()

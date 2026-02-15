@@ -7,25 +7,7 @@ namespace EvoCivTrader.UI
 {
     public class PolicyPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
-        [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text policyText;
-
-        private long lastSeq = -1;
-
-        private void Update()
-        {
-            if (statusPoller == null || !statusPoller.HasStatus)
-            {
-                return;
-            }
-            if (statusPoller.UpdateSequence == lastSeq)
-            {
-                return;
-            }
-            lastSeq = statusPoller.UpdateSequence;
-
-            BindStatus(statusPoller.CurrentStatus, statusPoller.CurrentTypedStatus);
-        }
 
         public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
         {
@@ -50,6 +32,16 @@ namespace EvoCivTrader.UI
                 + HudPresenter.FormatPolicyVentureCap(policy.venture_cap)
                 + "\n"
                 + HudPresenter.FormatPolicyReasonBullets(reasons);
+        }
+
+        public bool HasRequiredReferences()
+        {
+            return policyText != null;
+        }
+
+        public string MissingReferences()
+        {
+            return policyText == null ? "policyText" : string.Empty;
         }
     }
 }

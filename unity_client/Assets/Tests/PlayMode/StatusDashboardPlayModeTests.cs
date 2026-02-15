@@ -1,8 +1,7 @@
 using System.Collections;
-using System.IO;
+using System;
+using System.Linq;
 using EvoCiv.Debugging;
-using EvoCiv.Status;
-using EvoCivTrader.Presenters;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -13,13 +12,23 @@ namespace EvoCiv.Tests.PlayMode
 {
     public sealed class StatusDashboardPlayModeTests
     {
-        private static string LoadFixture(string name)
+#if UNITY_EDITOR
+        [OneTimeSetUp]
+        public void EnsureAssetsBuilt()
         {
-            string root = Application.dataPath;
-            string path = Path.Combine(root, "Fixtures", "status_samples", name);
-            Assert.IsTrue(File.Exists(path), "fixture_missing: " + path);
-            return File.ReadAllText(path);
+            var type = Type.GetType("EvoCiv.Editor.StatusDashboardBuilder, Assembly-CSharp-Editor");
+            if (type == null)
+            {
+                type = AppDomain.CurrentDomain.GetAssemblies()
+                    .SelectMany(a => a.GetTypes())
+                    .FirstOrDefault(t => t.FullName == "EvoCiv.Editor.StatusDashboardBuilder");
+            }
+            Assert.IsNotNull(type, "StatusDashboardBuilder type not found");
+            var method = type.GetMethod("BuildAll");
+            Assert.IsNotNull(method, "BuildAll not found on StatusDashboardBuilder");
+            method.Invoke(null, null);
         }
+#endif
 
         [UnityTest]
         public IEnumerator StatusDashboard_HealthyFixture_RendersExpectedSummary()
@@ -27,26 +36,31 @@ namespace EvoCiv.Tests.PlayMode
             yield return SceneManager.LoadSceneAsync("StatusDashboard", LoadSceneMode.Single);
             Assert.AreEqual("StatusDashboard", SceneManager.GetActiveScene().name);
 
-            var status = StatusJson.Parse(LoadFixture("status_healthy.json"));
-            var model = ControlPlaneStatusMapper.ToUiStatus(status);
+            var controller = UnityEngine.Object.FindObjectOfType<EvoCivTrader.UI.StatusDashboardController>();
+            Assert.IsNotNull(controller, "missing StatusDashboardController");
+            Assert.IsTrue(controller.ValidateBinderWiring(out string wiring), "wiring failure: " + wiring);
+            controller.RenderFixtureByResourcePath("status_samples/status_healthy");
+            yield return null;
 
-            Assert.IsTrue(HudPresenter.FormatFeedQualityPill(model.feed_quality_state).Contains("HEALTHY"));
-            Assert.AreEqual(string.Empty, HudPresenter.FormatFreezeBanner(model.execution_frozen, model.frozen_reason, model.last_market_bar_close_ts, model.staleness_s));
-            Assert.IsTrue(HudPresenter.FormatDriftTrafficLight(model.drift_state).Contains("GREEN"));
-            Assert.GreaterOrEqual(model.FarmBudgetRowsOrEmpty().Length, 1);
-            Assert.IsTrue(HudPresenter.FormatTradesToday(model.trades_today).Contains("Trades today"));
+            var allText = UnityEngine.Object.FindObjectsOfType<Text>(true).Select(t => t.text ?? string.Empty).ToArray();
+            Assert.IsTrue(allText.Any(t => t.Contains("HEALTHY")), "missing HEALTHY text");
+            Assert.IsFalse(allText.Any(t => t.Contains("EXECUTION FROZEN")), "freeze banner should be empty");
+            Assert.IsTrue(allText.Any(t => t.Contains("GREEN")), "missing GREEN drift");
         }
 
         [UnityTest]
         public IEnumerator StatusDashboard_StaleFixture_ShowsFreezeState()
         {
             yield return SceneManager.LoadSceneAsync("StatusDashboard", LoadSceneMode.Single);
-            var status = StatusJson.Parse(LoadFixture("status_stale.json"));
-            var model = ControlPlaneStatusMapper.ToUiStatus(status);
+            var controller = UnityEngine.Object.FindObjectOfType<EvoCivTrader.UI.StatusDashboardController>();
+            Assert.IsNotNull(controller, "missing StatusDashboardController");
+            Assert.IsTrue(controller.ValidateBinderWiring(out string wiring), "wiring failure: " + wiring);
+            controller.RenderFixtureByResourcePath("status_samples/status_stale_frozen");
+            yield return null;
 
-            string freeze = HudPresenter.FormatFreezeBanner(model.execution_frozen, model.frozen_reason, model.last_market_bar_close_ts, model.staleness_s);
-            Assert.IsTrue(freeze.Contains("EXECUTION FROZEN"));
-            Assert.IsTrue(HudPresenter.FormatLiveness(model.feed_quality_state, false).ToLowerInvariant().Contains("frozen"));
+            var allText = UnityEngine.Object.FindObjectsOfType<Text>(true).Select(t => t.text ?? string.Empty).ToArray();
+            Assert.IsTrue(allText.Any(t => t.Contains("FROZEN")), "expected frozen banner text");
+            Assert.IsTrue(allText.Any(t => t.Contains("STALE")), "expected stale/feed text");
         }
 
         [UnityTest]

@@ -1,0 +1,27 @@
+{
+  "market_data_ready": true,
+  "paper_execution_enabled": true,
+  "broker_execution_ready": false,
+  "live_trading_enabled": false,
+  "execution_frozen": false,
+  "frozen_reason": null,
+  "feed_quality_state": "DEGRADED",
+  "ws_state": "HEALTHY",
+  "staleness_s": 1.4,
+  "last_market_bar_close_ts": "2026-02-15T10:01:00Z",
+  "drift_state": "YELLOW",
+  "drift_score": 0.48,
+  "active_symbols": ["BTCUSDT", "ETHUSDT"],
+  "disabled_symbols": ["SOLUSDT"],
+  "farm_budget_rows": [
+    {"farm_type": "CORE_BTC", "budget_remaining": 3, "trades_today": 1, "turnover_per_day": 1.0}
+  ],
+  "drift_symbol_states_list": [
+    {"symbol": "BTCUSDT", "drift_state": "GREEN"},
+    {"symbol": "SOLUSDT", "drift_state": "RED"}
+  ],
+  "symbol_feed_states": [
+    {"symbol": "BTCUSDT", "feed_quality_state": "HEALTHY", "staleness_s": 1.1, "gaps_detected_5m": 0, "reason": ""},
+    {"symbol": "SOLUSDT", "feed_quality_state": "STALE", "staleness_s": 55.0, "gaps_detected_5m": 3, "reason": "SYMBOL_DISABLED_STALE"}
+  ]
+}

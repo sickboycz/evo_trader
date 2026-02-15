@@ -1,11 +1,11 @@
 # ChatGPT Continuation Report
-Version: 2.3.0
+Version: 2.4.0
 Date: 2026-02-15
 
 ## 1) Current State
 - Branch: `main`
-- Baseline before this patch: `v2.2.0`
-- Focus delivered: Unity prefab/scene wiring + CI playmode gate scaffold, drift dataset-hash provenance plumbing from orchestrator metadata, `/status` schema validation, and WS soak trend dashboard with regression gate.
+- Baseline before this patch: `v2.3.0`
+- Focus delivered: real Unity asset build/wiring pipeline, true Unity headless CI tests, and WS soak baselining (7d/30d) with regression gates.
 
 ## 2) Policy Locked In
 - `VENUE_MODE=market_data_only`
@@ -14,104 +14,96 @@ Date: 2026-02-15
 - `BINANCE_MARKETDATA_ONLY=1`
 - No Binance private endpoints, no orders, no brokers.
 
-## 3) v2.3 Scope Delivered
+## 3) v2.4 Scope Delivered
 
-### A) Unity StatusDashboard wiring + playmode gate scaffold
-- Added controller-driven status dispatch path:
-  - `unity_client/Assets/Scripts/UI/Status/StatusDashboardController.cs`
-  - `unity_client/Assets/Scripts/UI/Status/IStatusPanelBinder.cs`
-  - `unity_client/Assets/Scripts/UI/Status/StatusHudBinder.cs`
-- Updated panel binders to support controller push binding:
-  - `DriftPanelBinder.cs`
-  - `FarmsPanelBinder.cs`
-  - `SettlementsPanelBinder.cs`
-  - `PolicyPanelBinder.cs`
-  - `CalibrationPanelBinder.cs`
-- Added dashboard assets:
+### A) Unity real asset authoring pipeline
+- Added editor asset builder:
+  - `unity_client/Assets/Editor/StatusDashboardBuilder.cs`
+  - method: `EvoCiv.Editor.StatusDashboardBuilder.BuildAll`
+- Builder creates/wires deterministically:
   - `unity_client/Assets/Scenes/StatusDashboard.unity`
   - `unity_client/Assets/Prefabs/StatusPanels/*.prefab`
-- Added deterministic fixture resources for runtime/playmode:
-  - `unity_client/Assets/Resources/status_samples/status_healthy.txt`
-  - `unity_client/Assets/Resources/status_samples/status_stale.txt`
-- Added playmode test scaffold:
+- Added marker component:
+  - `unity_client/Assets/Scripts/UI/Status/StatusPrefabMarker.cs`
+  - marker version: `v2.4`
+- Binders now expose required-reference checks via `IStatusPanelBinder` and are controller-driven (no binder self-polling).
+- `StatusDashboardController` now supports:
+  - fixture mode network bypass
+  - optional fixture cycling
+  - binder wiring validation API for tests
+
+### B) Unity tests + CI headless
+- Added EditMode prefab wiring test:
+  - `unity_client/Assets/Tests/EditMode/PrefabReferenceValidationTests.cs`
+- Updated PlayMode tests:
   - `unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs`
-- Added CI-facing playmode command:
-  - `scripts/unity_playmode_ci.py`
-  - `make unity_playmode_tests`
-  - CI workflow now runs `make unity_playmode_tests`.
+  - now validates binder wiring and fixture-rendered text states
+- Added scripts:
+  - `scripts/unity_build_assets.sh`
+  - `scripts/unity_headless_tests.sh`
+  - `scripts/unity_playmode_ci.sh`
+- Added CI workflow:
+  - `.github/workflows/unity-tests.yml`
+  - uses `game-ci/unity-test-runner` for EditMode + PlayMode
+- Added Unity project version file:
+  - `unity_client/ProjectSettings/ProjectVersion.txt`
 
-### B) Drift dataset-hash provenance plumbing
-- `engine_py/core/simcore.py`
-  - reads `outputs/ops/orchestrator_metadata.json` (or `ORCHESTRATOR_METADATA_PATH`)
-  - dataset hash preference: env override -> orchestrator (`market_cache_hash`, then `replay_segment_hash`, then `dataset_hash`) -> deterministic fallback
-  - writes run metadata snapshot including:
-    - `market_cache_hash`
-    - `replay_segment_hash`
-    - `dataset_hash`
-    - `drift_reference_dataset_hash`
-    - `symbol_signature`
-    - `bar_alignment_policy`
-    - `gap_policy`
-    - `orchestrator_metadata_path`
-- `engine_py/export/smoke_artifacts.py`
-  - mirrors orchestrator metadata fields into `run_meta.json`.
-- `engine_py/drift/reference_profiles.py`
-  - enforced deterministic selection priority:
-    1. mode + symbol signature + dataset hash
-    2. mode + symbol signature latest
-    3. mode latest
+### C) Fixture expansion
+- Added deterministic Resources fixtures:
+  - `unity_client/Assets/Resources/status_samples/status_healthy.json`
+  - `unity_client/Assets/Resources/status_samples/status_degraded.json`
+  - `unity_client/Assets/Resources/status_samples/status_stale_frozen.json`
+  - `unity_client/Assets/Resources/status_samples/status_drift_symbol_disabled.json`
+  - `unity_client/Assets/Resources/status_samples/status_sidecar_restart.json`
 
-### C) Status contract + typed rows stability
-- Added schema:
-  - `protocol/schemas/status.schema.json`
-- `scripts/runtime_tests.py` now validates control-plane `/status` against schema.
-- Added typed-row stability tests to guard list/object shape and prevent JSON dump strings in typed rows.
+### D) Drift dataset hash + run metadata continuity
+- Existing v2.3 dataset-hash priority logic retained and tested.
+- Added/kept tests for deterministic and hash-priority selection naming expected for v2.4.
 
-### D) WS soak history/trend/regression gate
-- Added history archiver:
+### E) WS soak baselines + gates
+- Reworked history indexing:
   - `scripts/ws_soak_history.py`
-  - writes `outputs/ops/ws_soak_history/ws_soak_YYYYMMDD_HHMMSS.json`
-  - appends `outputs/ops/ws_soak_index.json`
-- Added trend + gate:
-  - `scripts/ws_soak_trend.py`
+  - index now includes `last_7d`, `last_30d`, and rolling `window_stats`
+- Added baseline builder:
+  - `scripts/ws_soak_baseline.py`
   - writes:
-    - `outputs/ops/ws_soak_trend.md`
-    - `outputs/ops/ws_soak_trend.json`
-    - `outputs/ops/ws_soak_trend.csv`
-  - computes reconnect/staleness/gaps/health-state trends
-  - emits `WS_SLO_REGRESSION` to ops events on regression
-  - `--gate` returns non-zero when regression detected
-- Updated make targets:
-  - `ws_soak` archives history after soak run
-  - `ws_soak_trend`
-  - `ws_soak_gate` (guarded by `RUN_LIVE_TESTS=1`)
-- Extended soak report payload with additional trend metrics in:
+    - `outputs/ops/ws_baselines/baseline_7d.json`
+    - `outputs/ops/ws_baselines/baseline_30d.json`
+- Reworked trend/gate:
+  - `scripts/ws_soak_trend.py`
+  - gate compares latest run against absolute thresholds and 7d baseline with `regression_delta` (default 0.25)
+  - emits `WS_SLO_REGRESSION` with metric/baseline/last/delta/reason
+- Extended soak report metrics in:
   - `tests_runtime/test_binance_multisymbol_soak.py`
 
-### E) Unity no-raw-JSON hardening
-- `scripts/check_unity_no_raw_json.py`
-  - now scans scripts + prefab/scene/playmode files + rendered text artifacts
-  - keeps audit utility file exempt from false-positive regex self-matches.
-- `scripts/unity_status_smoke.py`
-  - now verifies required StatusDashboard scene/prefab/playmode assets exist.
+### F) Make targets
+- Added:
+  - `unity_build_assets`
+  - `unity_tests_headless`
+  - `ws_baseline_7d`
+  - `ws_baseline_30d`
+  - `ws_soak_gate_7d`
+- Existing targets preserved:
+  - `ws_soak`, `ws_soak_trend`, `ws_soak_gate`
 
 ## 4) New/Updated Tests
 - Added:
-  - `tests/test_dataset_hash_priority_selection.py`
-  - `tests/test_reference_profile_selection_deterministic_with_hashes.py`
-  - `tests/test_orchestrator_metadata_written_to_run_meta.py`
-  - `tests/test_status_schema_contract.py`
-  - `tests/test_status_typed_rows.py`
-  - `tests/test_ws_soak_trend.py`
+  - `tests/test_reference_profile_hash_priority_selection.py`
+  - `tests/test_reference_profile_selection_deterministic.py`
+  - `tests/test_status_contract_shapes.py`
+  - `tests/test_ws_soak_trend.py` (expanded for baselines)
+  - `unity_client/Assets/Tests/EditMode/PrefabReferenceValidationTests.cs`
 - Updated:
+  - `unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs`
   - `tests_runtime/test_binance_multisymbol_soak.py`
-  - existing Unity smoke/no-json tests still pass.
 
 ## 5) Docs Updated
 - `docs/ops/UNITY_STATUS_BINDING.md`
+- `docs/ops/UNITY_CI_TESTS.md` (new)
+- `docs/ops/WS_SLO.md` (new)
 - `docs/ops/DRIFT_WEATHER.md`
-- `docs/ops/DATA_OUTAGE.md`
 - `docs/CHATGPT_CONTINUATION_REPORT.md`
+- `README.md`
 
 ## 6) Commands
 Required:
@@ -121,21 +113,24 @@ make runtime_tests
 make runtime_chaos
 make verify_all
 ```
-Additional:
+
+Unity local optional (requires installed Unity):
 ```bash
-make unity_playmode_tests
-make ws_soak_trend
+make unity_tests_headless
 ```
-Optional guarded:
+
+WS optional guarded:
 ```bash
 RUN_LIVE_TESTS=1 make ws_soak
-RUN_LIVE_TESTS=1 make ws_soak_gate
+RUN_LIVE_TESTS=1 make ws_baseline_7d
+RUN_LIVE_TESTS=1 make ws_baseline_30d
+RUN_LIVE_TESTS=1 make ws_soak_gate_7d
 ```
 
 ## 7) Remaining Work Candidates
-1. Wire real Unity editor-authored prefab serialized references and full scene layout (current repo uses placeholder YAML assets).
-2. Enable true Unity headless `-runTests` in CI with managed Unity executable/license runtime.
-3. Add long-horizon ws soak baselining over larger history windows in production ops.
+1. In CI, optionally add explicit pre-test asset-build step invoking `scripts/unity_playmode_ci.sh` for stricter reproducibility.
+2. Add richer down-state sampling in soak reports if needed for production SLO dashboards.
+3. Keep policy/execution lock unchanged until an explicit policy flip cycle.
 
 ## 8) Continuation Rule
 - After each commit, update this report with scope, validation, and next actions.

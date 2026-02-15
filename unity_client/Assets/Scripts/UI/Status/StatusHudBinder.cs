@@ -17,5 +17,15 @@ namespace EvoCivTrader.UI
             }
             hudPresenter.Render(typedStatus);
         }
+
+        public bool HasRequiredReferences()
+        {
+            return hudPresenter != null;
+        }
+
+        public string MissingReferences()
+        {
+            return hudPresenter == null ? "hudPresenter" : string.Empty;
+        }
     }
 }

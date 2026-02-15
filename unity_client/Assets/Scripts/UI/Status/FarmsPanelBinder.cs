@@ -7,26 +7,7 @@ namespace EvoCivTrader.UI
 {
     public class FarmsPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
-        [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text farmsText;
-
-        private long lastSeq = -1;
-
-        private void Update()
-        {
-            if (statusPoller == null || !statusPoller.HasStatus)
-            {
-                return;
-            }
-            if (statusPoller.UpdateSequence == lastSeq)
-            {
-                return;
-            }
-            lastSeq = statusPoller.UpdateSequence;
-
-            StatusModel status = statusPoller.CurrentStatus;
-            BindStatus(status, statusPoller.CurrentTypedStatus);
-        }
 
         public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
         {
@@ -58,6 +39,16 @@ namespace EvoCivTrader.UI
             }
             text += HudPresenter.FormatVentureQuarantineBadge(status.venture_quarantine_active);
             farmsText.text = text;
+        }
+
+        public bool HasRequiredReferences()
+        {
+            return farmsText != null;
+        }
+
+        public string MissingReferences()
+        {
+            return farmsText == null ? "farmsText" : string.Empty;
         }
     }
 }

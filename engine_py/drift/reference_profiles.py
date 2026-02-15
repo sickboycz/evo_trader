@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,7 @@ def build_reference_profile(
         "mode_id": str(mode_id),
         "dataset_hash": str(dataset_hash),
         "calibration_id": str(calibration_id),
+        "created_at_ts": str(reference_window.get("end_iso", "")) or str(reference_window.get("start_iso", "")),
         "symbols_signature": symbols_signature(symbols),
         "symbols": symbols,
         "reference_window": {
@@ -263,6 +265,7 @@ def upsert_reference_profile(root_dir: Path, profile: dict[str, Any]) -> tuple[P
         "file_json": str(profile_json_path.relative_to(root_dir)),
         "file_md": str(profile_md_path.relative_to(root_dir)),
         "catalog_order": existing_order if existing_order is not None else next_order,
+        "created_at_ts": str(profile.get("created_at_ts", "")) or datetime.utcnow().isoformat() + "Z",
     }
     entries.append(entry)
     entries.sort(
@@ -308,10 +311,19 @@ def select_reference_profile_entry(
     else:
         tier = mode_matches
 
-    def _key(entry: dict[str, Any]) -> tuple[int, str]:
+    def _created_rank(entry: dict[str, Any]) -> float:
+        raw = str(entry.get("created_at_ts", ""))
+        if not raw:
+            return 0.0
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0.0
+
+    def _key(entry: dict[str, Any]) -> tuple[float, int, str]:
         order = int(entry.get("catalog_order", 0) or 0)
-        # Newest catalog order first, deterministic tie-break by profile_id.
-        return (-order, str(entry.get("profile_id", "")))
+        # Prefer newest timestamp, then newest catalog order, then deterministic profile id.
+        return (-_created_rank(entry), -order, str(entry.get("profile_id", "")))
 
     return sorted(tier, key=_key)[0]
 

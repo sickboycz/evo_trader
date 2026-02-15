@@ -7,25 +7,7 @@ namespace EvoCivTrader.UI
 {
     public class CalibrationPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
-        [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text calibrationText;
-
-        private long lastSeq = -1;
-
-        private void Update()
-        {
-            if (statusPoller == null || !statusPoller.HasStatus)
-            {
-                return;
-            }
-            if (statusPoller.UpdateSequence == lastSeq)
-            {
-                return;
-            }
-            lastSeq = statusPoller.UpdateSequence;
-
-            BindStatus(statusPoller.CurrentStatus, statusPoller.CurrentTypedStatus);
-        }
 
         public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
         {
@@ -42,6 +24,16 @@ namespace EvoCivTrader.UI
                 calibration.green_threshold,
                 calibration.red_threshold
             );
+        }
+
+        public bool HasRequiredReferences()
+        {
+            return calibrationText != null;
+        }
+
+        public string MissingReferences()
+        {
+            return calibrationText == null ? "calibrationText" : string.Empty;
         }
     }
 }

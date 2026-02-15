@@ -15,6 +15,9 @@ namespace EvoCivTrader.UI
         [SerializeField] private bool fixtureMode;
         [SerializeField] private string fixtureResourcePath = "status_samples/status_healthy";
         [SerializeField] private TextAsset fixtureAsset;
+        [SerializeField] private string[] fixtureCycle = new[] { "status_samples/status_healthy" };
+        [SerializeField] private KeyCode nextFixtureKey = KeyCode.F8;
+        [SerializeField] private bool enableFixtureCycleInEditor = true;
 
         [Header("UI")]
         [SerializeField] private Text uiStaleBannerText;
@@ -24,6 +27,7 @@ namespace EvoCivTrader.UI
 
         private readonly List<IStatusPanelBinder> _binders = new();
         private bool _bound;
+        private int _fixtureIndex;
 
         private void Awake()
         {
@@ -59,6 +63,10 @@ namespace EvoCivTrader.UI
 
             if (UseFixtureMode())
             {
+                if (statusPoller != null)
+                {
+                    statusPoller.enabled = false;
+                }
                 RenderFixturePayload();
             }
         }
@@ -175,6 +183,66 @@ namespace EvoCivTrader.UI
                     }
                 }
             }
+        }
+
+        private void Update()
+        {
+            if (!UseFixtureMode())
+            {
+                return;
+            }
+#if UNITY_EDITOR
+            if (!enableFixtureCycleInEditor)
+            {
+                return;
+            }
+            if (!Input.GetKeyDown(nextFixtureKey))
+            {
+                return;
+            }
+            CycleFixture();
+#endif
+        }
+
+        public void CycleFixture()
+        {
+            if (fixtureCycle == null || fixtureCycle.Length == 0)
+            {
+                return;
+            }
+            _fixtureIndex = (_fixtureIndex + 1) % fixtureCycle.Length;
+            string path = fixtureCycle[_fixtureIndex];
+            string json = LoadFixtureJson(path);
+            if (!StatusJson.TryParse(json, out ControlPlaneStatus typed) || typed == null)
+            {
+                return;
+            }
+            Dispatch(typed);
+        }
+
+        public bool ValidateBinderWiring(out string message)
+        {
+            List<string> failures = new();
+            for (int idx = 0; idx < _binders.Count; idx++)
+            {
+                IStatusPanelBinder binder = _binders[idx];
+                if (!binder.HasRequiredReferences())
+                {
+                    failures.Add(binder.GetType().Name + ": " + binder.MissingReferences());
+                }
+            }
+            message = string.Join("; ", failures);
+            return failures.Count == 0;
+        }
+
+        public void RenderFixtureByResourcePath(string resourcePath)
+        {
+            string json = LoadFixtureJson(resourcePath);
+            if (!StatusJson.TryParse(json, out ControlPlaneStatus typed) || typed == null)
+            {
+                return;
+            }
+            Dispatch(typed);
         }
     }
 }

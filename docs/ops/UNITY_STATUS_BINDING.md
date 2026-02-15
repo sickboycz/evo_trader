@@ -1,4 +1,4 @@
-# Unity Status Binding (v2.3)
+# Unity Status Binding (v2.4)
 
 ## Contract
 Unity panels bind to control-plane `/status` at fixed cadence (default 2Hz).
@@ -12,7 +12,13 @@ Key fields consumed:
 - policy: `policy_runtime`
 - calibration: `calibration`
 
-## Scene + Prefabs
+## Editor-Authored Assets
+Assets are generated/wired by:
+- `unity_client/Assets/Editor/StatusDashboardBuilder.cs`
+- menu: `EvoCiv/Build/Status Dashboard Assets`
+- CLI: `scripts/unity_build_assets.sh` (`-executeMethod EvoCiv.Editor.StatusDashboardBuilder.BuildAll`)
+
+Generated assets:
 - Scene: `unity_client/Assets/Scenes/StatusDashboard.unity`
 - Prefabs:
   - `unity_client/Assets/Prefabs/StatusPanels/StatusHud.prefab`
@@ -21,6 +27,8 @@ Key fields consumed:
   - `unity_client/Assets/Prefabs/StatusPanels/SettlementsPanel.prefab`
   - `unity_client/Assets/Prefabs/StatusPanels/PolicyPanel.prefab`
   - `unity_client/Assets/Prefabs/StatusPanels/CalibrationPanel.prefab`
+
+All status prefabs include `StatusPrefabMarker` with version `v2.4`.
 
 ## Runtime Components
 - Typed status model:
@@ -44,13 +52,20 @@ Key fields consumed:
 - If `execution_frozen=true`: show freeze banner and disable advance actions in scene wiring.
 - If drift is RED: show warning badge and panel explanation.
 - If symbol is disabled: render it with plain-text reason from `symbol_feed_states[].reason`.
+- Binders are push-updated by controller; no runtime `FindObjectOfType`/hidden binder polling paths.
 
 ## Fixture Mode
 `StatusDashboardController` supports deterministic fixture rendering:
 - `STATUS_FIXTURE_MODE=1`
-- `STATUS_FIXTURE_FILE=unity_client/Assets/Fixtures/status_samples/status_healthy.json`
+- `STATUS_FIXTURE_FILE=status_samples/status_healthy` (Resources path or file path)
+- Editor fixture cycle key (optional): `F8`
 
-Resources fixtures are also supported (`unity_client/Assets/Resources/status_samples/*.txt`) for playmode execution.
+Resources fixtures:
+- `unity_client/Assets/Resources/status_samples/status_healthy.json`
+- `unity_client/Assets/Resources/status_samples/status_degraded.json`
+- `unity_client/Assets/Resources/status_samples/status_stale_frozen.json`
+- `unity_client/Assets/Resources/status_samples/status_drift_symbol_disabled.json`
+- `unity_client/Assets/Resources/status_samples/status_sidecar_restart.json`
 
 ## No-JSON guarantee
 - Presenter/binder text must be human-readable only.
@@ -58,9 +73,11 @@ Resources fixtures are also supported (`unity_client/Assets/Resources/status_sam
   - `scripts/check_unity_no_raw_json.py`
   - `scripts/unity_status_smoke.py`
   - `scripts/unity_playmode_ci.py`
-  - fixture samples in `unity_client/Assets/Fixtures/status_samples/*.json`
+  - fixture samples in `unity_client/Assets/Resources/status_samples/*.json`
   - playmode tests in `unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs`
+  - editmode wiring tests in `unity_client/Assets/Tests/EditMode/PrefabReferenceValidationTests.cs`
 
 ## Smoke
 - `make unity_status_smoke`
 - `make unity_playmode_tests`
+- `make unity_tests_headless` (requires local Unity executable)

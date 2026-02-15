@@ -7,28 +7,9 @@ namespace EvoCivTrader.UI
 {
     public class DriftPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
-        [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text driftSummaryText;
         [SerializeField] private Text driftSymbolsText;
         [SerializeField] private Text freezeBannerText;
-
-        private long lastSeq = -1;
-
-        private void Update()
-        {
-            if (statusPoller == null || !statusPoller.HasStatus)
-            {
-                return;
-            }
-            if (statusPoller.UpdateSequence == lastSeq)
-            {
-                return;
-            }
-            lastSeq = statusPoller.UpdateSequence;
-
-            StatusModel status = statusPoller.CurrentStatus;
-            BindStatus(status, statusPoller.CurrentTypedStatus);
-        }
 
         public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
         {
@@ -74,6 +55,29 @@ namespace EvoCivTrader.UI
                     status.staleness_s
                 );
             }
+        }
+
+        public bool HasRequiredReferences()
+        {
+            return driftSummaryText != null && driftSymbolsText != null && freezeBannerText != null;
+        }
+
+        public string MissingReferences()
+        {
+            string missing = string.Empty;
+            if (driftSummaryText == null)
+            {
+                missing += " driftSummaryText";
+            }
+            if (driftSymbolsText == null)
+            {
+                missing += " driftSymbolsText";
+            }
+            if (freezeBannerText == null)
+            {
+                missing += " freezeBannerText";
+            }
+            return missing.Trim();
         }
     }
 }

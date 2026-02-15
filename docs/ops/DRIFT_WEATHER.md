@@ -43,12 +43,15 @@ Engine reads optional orchestrator metadata from:
 
 Expected metadata keys:
 - `market_cache_hash`
-- `replay_segment_hash`
-- `dataset_hash`
+- `replay_segment_hash` (optional)
+- `dataset_hash` (optional fallback)
 - `symbol_signature`
-- `bar_alignment_policy`
+- `timeframe`
+- `bar_alignment` / `bar_alignment_policy`
 - `gap_policy`
 - `calibration_id`
+- `cache_location`
+- `build_timestamp`
 
 ## Runtime selection rules
 Reference profile selection is deterministic and uses this priority:

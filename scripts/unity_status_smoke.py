@@ -18,8 +18,16 @@ def _load_fixture(path: Path) -> dict:
 def main() -> int:
     fixture_root = Path("unity_client/Assets/Fixtures/status_samples")
     script_root = Path("unity_client/Assets/Scripts")
+    resource_fixtures = [
+        Path("unity_client/Assets/Resources/status_samples/status_healthy.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_degraded.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_stale_frozen.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_drift_symbol_disabled.json"),
+        Path("unity_client/Assets/Resources/status_samples/status_sidecar_restart.json"),
+    ]
     required_assets = [
         Path("unity_client/Assets/Scenes/StatusDashboard.unity"),
+        Path("unity_client/Assets/Tests/EditMode/PrefabReferenceValidationTests.cs"),
         Path("unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs"),
         Path("unity_client/Assets/Prefabs/StatusPanels/DriftPanel.prefab"),
         Path("unity_client/Assets/Prefabs/StatusPanels/FarmsPanel.prefab"),
@@ -33,6 +41,9 @@ def main() -> int:
     for asset in required_assets:
         if not asset.exists():
             raise SystemExit(f"missing_status_dashboard_asset:{asset}")
+    for fixture in resource_fixtures:
+        if not fixture.exists():
+            raise SystemExit(f"missing_status_resource_fixture:{fixture}")
 
     fixture_files = sorted(fixture_root.glob("*.json"))
     if not fixture_files:
@@ -60,6 +71,10 @@ def main() -> int:
         if "Presenter" in str(path) or "Binder" in path.name:
             if JSON_LIKE.search(text):
                 failures.append(f"json_like_ui_string:{path}")
+    for prefab in sorted(Path("unity_client/Assets/Prefabs/StatusPanels").glob("*.prefab")):
+        text = prefab.read_text(encoding="utf-8")
+        if "StatusPrefabMarker" not in text or "v2.4" not in text:
+            failures.append(f"missing_v24_marker:{prefab}")
 
     if failures:
         for failure in failures:

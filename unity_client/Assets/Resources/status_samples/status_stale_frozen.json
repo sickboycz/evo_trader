@@ -1,0 +1,26 @@
+{
+  "market_data_ready": false,
+  "paper_execution_enabled": false,
+  "broker_execution_ready": false,
+  "live_trading_enabled": false,
+  "execution_frozen": true,
+  "frozen_reason": "DATA_STALE",
+  "feed_quality_state": "STALE",
+  "ws_state": "STALE",
+  "staleness_s": 61.2,
+  "last_market_bar_close_ts": "2026-02-15T09:50:00Z",
+  "drift_state": "RED",
+  "drift_score": 0.81,
+  "drift_reason": "core regime divergence",
+  "active_symbols": ["BTCUSDT"],
+  "disabled_symbols": ["SOLUSDT"],
+  "farm_budget_rows": [
+    {"farm_type": "CORE_BTC", "budget_remaining": 2, "trades_today": 2, "turnover_per_day": 2.0}
+  ],
+  "drift_symbol_states_list": [
+    {"symbol": "BTCUSDT", "drift_state": "RED"}
+  ],
+  "symbol_feed_states": [
+    {"symbol": "BTCUSDT", "feed_quality_state": "STALE", "staleness_s": 61.2, "gaps_detected_5m": 4, "reason": ""}
+  ]
+}

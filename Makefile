@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch build_reference_profiles unity_status_smoke unity_playmode_tests smoke_e2e runtime_tests runtime_chaos ws_soak ws_soak_trend ws_soak_gate soak_runtime verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch build_reference_profiles unity_status_smoke unity_playmode_tests unity_tests_headless unity_build_assets smoke_e2e runtime_tests runtime_chaos ws_soak ws_soak_trend ws_soak_gate ws_baseline_7d ws_baseline_30d ws_soak_gate_7d soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -57,6 +57,12 @@ unity_status_smoke: bootstrap
 unity_playmode_tests: bootstrap
 	$(PY) scripts/unity_playmode_ci.py
 
+unity_build_assets:
+	./scripts/unity_build_assets.sh
+
+unity_tests_headless:
+	./scripts/unity_headless_tests.sh
+
 smoke_e2e: bootstrap
 	./scripts/e2e_smoke.sh
 
@@ -82,6 +88,28 @@ ws_soak_gate: bootstrap
 		$(PY) scripts/ws_soak_trend.py --out-dir outputs/ops --gate ; \
 	else \
 		echo "ws_soak_gate_skipped RUN_LIVE_TESTS=0"; \
+	fi
+
+ws_baseline_7d: bootstrap
+	@if [[ "$${RUN_LIVE_TESTS:-0}" == "1" ]]; then \
+		$(PY) scripts/ws_soak_baseline.py --out-dir outputs/ops --window 7d ; \
+	else \
+		echo "ws_baseline_7d_skipped RUN_LIVE_TESTS=0"; \
+	fi
+
+ws_baseline_30d: bootstrap
+	@if [[ "$${RUN_LIVE_TESTS:-0}" == "1" ]]; then \
+		$(PY) scripts/ws_soak_baseline.py --out-dir outputs/ops --window 30d ; \
+	else \
+		echo "ws_baseline_30d_skipped RUN_LIVE_TESTS=0"; \
+	fi
+
+ws_soak_gate_7d: bootstrap
+	@if [[ "$${RUN_LIVE_TESTS:-0}" == "1" ]]; then \
+		$(PY) scripts/ws_soak_baseline.py --out-dir outputs/ops --window 7d ; \
+		$(PY) scripts/ws_soak_trend.py --out-dir outputs/ops --gate ; \
+	else \
+		echo "ws_soak_gate_7d_skipped RUN_LIVE_TESTS=0"; \
 	fi
 
 soak_runtime: bootstrap

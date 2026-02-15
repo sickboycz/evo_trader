@@ -63,6 +63,7 @@ make calibration
 make calibrate_exec
 make smoke_unity
 make lint_unity
+make unity_playmode_tests
 make smoke_e2e
 make runtime_tests
 make runtime_chaos
@@ -71,6 +72,26 @@ make runtime_chaos
 Or run everything:
 ```bash
 make verify_all
+```
+
+## Unity CI and Headless Tests
+
+Unity CI workflow:
+- `.github/workflows/unity-tests.yml` (GameCI test runner, EditMode + PlayMode)
+
+Required CI secrets:
+- Preferred: `UNITY_LICENSE`
+- Fallback: `UNITY_SERIAL`, `UNITY_USERNAME`, `UNITY_PASSWORD`
+
+Local true headless Unity tests (if Unity is installed):
+```bash
+export UNITY_EXECUTABLE=/path/to/Unity
+make unity_tests_headless
+```
+
+Regenerate dashboard assets from editor method:
+```bash
+make unity_build_assets
 ```
 
 ## Operational Entry Points

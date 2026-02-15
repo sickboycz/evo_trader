@@ -56,6 +56,7 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
 
     observed_status_seq: list[int] = []
     staleness_samples: list[float] = []
+    core_gap_samples: list[int] = []
     feed_state_counts: dict[str, int] = {"HEALTHY": 0, "DEGRADED": 0, "STALE": 0, "DOWN": 0}
     reconnects_max = 0
     core_gaps_max = 0
@@ -89,7 +90,9 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
                 for sym in ("BTCUSDT", "ETHUSDT"):
                     sym_payload = symbol_status.get(sym, {})
                     if isinstance(sym_payload, dict):
-                        core_gaps_max = max(core_gaps_max, int(sym_payload.get("gaps_detected_5m", 0) or 0))
+                        gap_value = int(sym_payload.get("gaps_detected_5m", 0) or 0)
+                        core_gaps_max = max(core_gaps_max, gap_value)
+                        core_gap_samples.append(gap_value)
             event = engine.tick_sim()
             if event.get("type") == "ENGINE_FROZEN":
                 engine_frozen_samples += 1
@@ -107,6 +110,8 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
             "status_seq_last": observed_status_seq[-1],
             "reconnects_max": reconnects_max,
             "core_gaps_max": core_gaps_max,
+            "gaps_5m_avg": (sum(core_gap_samples) / len(core_gap_samples)) if core_gap_samples else 0.0,
+            "gaps_5m_p95": (sorted(core_gap_samples)[int(0.95 * (len(core_gap_samples) - 1))] if core_gap_samples else 0.0),
             "symbol_disabled_stale_events": len(incidents),
             "engine_frozen_samples": engine_frozen_samples,
             "avg_staleness_s": (sum(staleness_samples) / len(staleness_samples)) if staleness_samples else 0.0,
@@ -114,6 +119,7 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
             "healthy_pct": (100.0 * feed_state_counts["HEALTHY"] / max(1, sum(feed_state_counts.values()))),
             "degraded_pct": (100.0 * feed_state_counts["DEGRADED"] / max(1, sum(feed_state_counts.values()))),
             "stale_pct": (100.0 * (feed_state_counts["STALE"] + feed_state_counts["DOWN"]) / max(1, sum(feed_state_counts.values()))),
+            "down_pct": (100.0 * feed_state_counts["DOWN"] / max(1, sum(feed_state_counts.values()))),
         }
         out_path = Path("outputs/ops/ws_soak_report.json")
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -7,25 +7,7 @@ namespace EvoCivTrader.UI
 {
     public class SettlementsPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
-        [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text settlementsText;
-
-        private long lastSeq = -1;
-
-        private void Update()
-        {
-            if (statusPoller == null || !statusPoller.HasStatus)
-            {
-                return;
-            }
-            if (statusPoller.UpdateSequence == lastSeq)
-            {
-                return;
-            }
-            lastSeq = statusPoller.UpdateSequence;
-
-            BindStatus(statusPoller.CurrentStatus, statusPoller.CurrentTypedStatus);
-        }
 
         public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
         {
@@ -47,6 +29,16 @@ namespace EvoCivTrader.UI
                 "State",
                 preset
             );
+        }
+
+        public bool HasRequiredReferences()
+        {
+            return settlementsText != null;
+        }
+
+        public string MissingReferences()
+        {
+            return settlementsText == null ? "settlementsText" : string.Empty;
         }
     }
 }
