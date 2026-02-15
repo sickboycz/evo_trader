@@ -5,7 +5,7 @@ using UnityEngine.UI;
 
 namespace EvoCivTrader.UI
 {
-    public class DriftPanelBinder : MonoBehaviour
+    public class DriftPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
         [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text driftSummaryText;
@@ -27,6 +27,15 @@ namespace EvoCivTrader.UI
             lastSeq = statusPoller.UpdateSequence;
 
             StatusModel status = statusPoller.CurrentStatus;
+            BindStatus(status, statusPoller.CurrentTypedStatus);
+        }
+
+        public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
+        {
+            if (status == null)
+            {
+                return;
+            }
             if (driftSummaryText != null)
             {
                 driftSummaryText.text = HudPresenter.FormatDriftPanel(

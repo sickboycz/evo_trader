@@ -44,3 +44,9 @@
 - Sidecar test-only fault injection can be enabled with `ALLOW_FAULT_INJECT=1` and `--fault-inject ...`.
 - Control-plane now computes freeze/degrade using core-symbol liveness semantics when per-symbol status exists.
 - Non-core stale should degrade/disable symbol, not freeze core execution.
+
+## v2.3 Notes
+- Core vs non-core stale behavior is unchanged:
+  - core (`BTC`/`ETH`) stale/down => freeze
+  - non-core stale/down => symbol disabled without core freeze
+- Unity StatusDashboard now binds live typed `/status` payloads and surfaces `STALE UI DATA` when UI polling is stale.

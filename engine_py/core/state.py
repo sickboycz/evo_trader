@@ -138,6 +138,11 @@ class EngineState:
     drift_reference_profile_hash: str | None = None
     drift_reference_mode_id: str | None = None
     drift_reference_dataset_hash: str | None = None
+    market_cache_hash: str | None = None
+    replay_segment_hash: str | None = None
+    symbol_signature: str | None = None
+    bar_alignment_policy: str | None = None
+    gap_policy: str | None = None
     core_allocation_split: dict[str, float] = field(default_factory=dict)
     symbol_feed_quality: dict[str, str] = field(default_factory=dict)
     disabled_symbols: list[str] = field(default_factory=list)

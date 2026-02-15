@@ -21,7 +21,15 @@
     "ended_at": {"type": "string", "format": "date-time"},
     "engine_version": {"type": "string", "minLength": 1},
     "protocol_version": {"type": "string", "minLength": 1},
-    "calibration_id": {"type": "string"}
+    "calibration_id": {"type": "string"},
+    "market_cache_hash": {"type": ["string", "null"]},
+    "replay_segment_hash": {"type": ["string", "null"]},
+    "dataset_hash": {"type": ["string", "null"]},
+    "drift_reference_dataset_hash": {"type": ["string", "null"]},
+    "symbol_signature": {"type": ["string", "null"]},
+    "bar_alignment_policy": {"type": ["string", "null"]},
+    "gap_policy": {"type": ["string", "null"]},
+    "orchestrator_metadata_path": {"type": ["string", "null"]}
   },
   "additionalProperties": false
 }

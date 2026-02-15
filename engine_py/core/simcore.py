@@ -283,7 +283,9 @@ class Engine:
             "corr": float(os.environ.get("DRIFT_W_CORR", "0.25")),
             "vol_ratio": float(os.environ.get("DRIFT_W_VOLR", "0.10")),
         }
+        self._orchestrator_metadata = self._load_orchestrator_metadata()
         self._drift_dir: Path | None = None
+        self._run_meta_path: Path | None = None
         self._era_required_days = max(1, int(os.environ.get("ERA_OPTIMIZE_DAYS", "2")))
         self._symbol_seen_day_counts: dict[str, int] = {}
         self._drift_non_red_consecutive_days = 0
@@ -346,6 +348,7 @@ class Engine:
         else:
             self._configured_symbols = curated if curated else (f"BTC{quote}", f"ETH{quote}")
         self._configured_symbols = tuple(list(dict.fromkeys(self._configured_symbols)))
+        self._symbol_signature = ",".join(sorted(self._configured_symbols))
         self._load_reference_profile()
 
         core_weight = float(os.environ.get("CORE_BTC_WEIGHT", "0.80"))
@@ -422,6 +425,11 @@ class Engine:
                 else int(initial_population)
             ),
         )
+        self.state.symbol_signature = self._symbol_signature
+        self.state.market_cache_hash = str(self._orchestrator_metadata.get("market_cache_hash", "") or "") or None
+        self.state.replay_segment_hash = str(self._orchestrator_metadata.get("replay_segment_hash", "") or "") or None
+        self.state.bar_alignment_policy = str(self._orchestrator_metadata.get("bar_alignment_policy", "") or "") or None
+        self.state.gap_policy = str(self._orchestrator_metadata.get("gap_policy", "") or "") or None
         if self.state.farms:
             self.state.nav_core = sum(farm.nav for farm in self.state.farms if farm.farm_type in {"CORE_BTC", "CORE_ETH"})
             self.state.nav_adaptive = next((farm.nav for farm in self.state.farms if farm.farm_type == "ADAPTIVE"), 0.0)
@@ -589,6 +597,17 @@ class Engine:
             return (0.35, 0.70)
         return (green, red)
 
+    @staticmethod
+    def _load_orchestrator_metadata() -> dict[str, Any]:
+        path = Path(os.environ.get("ORCHESTRATOR_METADATA_PATH", "outputs/ops/orchestrator_metadata.json"))
+        if not path.exists():
+            return {}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
     def _drift_mode_id(self) -> str:
         if self._universe_mode == "btc_only":
             return "btc_only"
@@ -603,6 +622,13 @@ class Engine:
         explicit = os.environ.get("DRIFT_DATASET_HASH", "").strip()
         if explicit:
             return explicit
+        metadata_signature = str(self._orchestrator_metadata.get("symbol_signature", "") or "")
+        signature_matches = (not metadata_signature) or (metadata_signature == configured)
+        if signature_matches:
+            for key in ["market_cache_hash", "replay_segment_hash", "dataset_hash"]:
+                candidate = str(self._orchestrator_metadata.get(key, "") or "").strip()
+                if candidate:
+                    return candidate
         digest = hashlib.sha256(f"{self._drift_mode_id()}|{configured}|{self.seed}".encode("utf-8")).hexdigest()
         return digest[:16]
 
@@ -646,6 +672,7 @@ class Engine:
         if self._artifact_dir is None:
             return
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
+        self._run_meta_path = self._artifact_dir / "run_meta.json"
         self._council_dir = self._artifact_dir / "council"
         self._council_dir.mkdir(parents=True, exist_ok=True)
         self._drift_dir = self._artifact_dir / "drift"
@@ -710,6 +737,7 @@ class Engine:
                 "policy_preset_name",
             ],
         )
+        self._write_run_meta_snapshot()
 
     @staticmethod
     def _write_csv_header(path: Path, fieldnames: list[str]) -> None:
@@ -724,6 +752,33 @@ class Engine:
         with path.open("a", encoding="utf-8", newline="") as fh:
             writer = DictWriter(fh, fieldnames=fieldnames)
             writer.writerow(row)
+
+    def _write_run_meta_snapshot(self) -> None:
+        if self._run_meta_path is None:
+            return
+        payload = {
+            "run_id": self.state.run_id,
+            "mode": self.state.mode,
+            "seed": int(self.state.seed),
+            "ticks": max(1, int(self.state.step)),
+            "started_at": self._t0.isoformat().replace("+00:00", "Z"),
+            "ended_at": self.timestamp_for_step(max(0, int(self.state.step))),
+            "engine_version": "0.3.0",
+            "protocol_version": "1.1.0",
+            "calibration_id": str(self._orchestrator_metadata.get("calibration_id", "calib-smoke-v2")),
+            "market_cache_hash": self.state.market_cache_hash,
+            "replay_segment_hash": self.state.replay_segment_hash,
+            "dataset_hash": self._drift_dataset_hash(),
+            "drift_reference_dataset_hash": self.state.drift_reference_dataset_hash,
+            "symbol_signature": self._symbol_signature,
+            "bar_alignment_policy": self.state.bar_alignment_policy or str(self._orchestrator_metadata.get("bar_alignment_policy", "")),
+            "gap_policy": self.state.gap_policy or str(self._orchestrator_metadata.get("gap_policy", "")),
+            "orchestrator_metadata_path": str(
+                Path(os.environ.get("ORCHESTRATOR_METADATA_PATH", "outputs/ops/orchestrator_metadata.json"))
+            ),
+        }
+        self._run_meta_path.parent.mkdir(parents=True, exist_ok=True)
+        self._run_meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     def _normalize_farm_weights(self, core_weight: float, adaptive_weight: float, venture_weight: float) -> dict[str, float]:
         core = max(0.0, core_weight)
@@ -2672,6 +2727,7 @@ class Engine:
         }
         self._append_event(event)
         self._append_step_metrics_artifact(fee_drag=fee_drag, slippage_drag=slippage_drag, turnover_per_day=turnover_per_day)
+        self._write_run_meta_snapshot()
         if self.state.execution_enabled:
             self._route_farm_intents(bars)
         self._validate_trade_count_invariant()

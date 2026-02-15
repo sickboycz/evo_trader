@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import hashlib
+import os
 from pathlib import Path
 
 from engine_py.core.simcore import Engine, EngineConfig
@@ -56,6 +57,22 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
             )
         )
 
+    orchestrator_path = Path(os.environ.get("ORCHESTRATOR_METADATA_PATH", "outputs/ops/orchestrator_metadata.json"))
+    orchestrator: dict = {}
+    if orchestrator_path.exists():
+        try:
+            parsed = json.loads(orchestrator_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                orchestrator = parsed
+        except Exception:
+            orchestrator = {}
+    symbol_signature = ",".join(sorted(set([engine.state.trading_symbol] + list(engine.state.active_symbols))))
+    market_cache_hash = str(orchestrator.get("market_cache_hash", "") or "") or None
+    replay_segment_hash = str(orchestrator.get("replay_segment_hash", "") or "") or None
+    dataset_hash = str(orchestrator.get("dataset_hash", "") or "") or market_cache_hash or replay_segment_hash
+    if not dataset_hash:
+        dataset_hash = hashlib.sha256(f"smoke|{symbol_signature}|{ticks}|{seed}".encode("utf-8")).hexdigest()[:16]
+
     run_meta = {
         "run_id": engine.state.run_id,
         "mode": engine.state.mode,
@@ -66,6 +83,14 @@ def export_smoke_artifacts(output_dir: Path, seed: int = 7, ticks: int = 32) -> 
         "engine_version": "0.1.0",
         "protocol_version": "1.1.0",
         "calibration_id": "calib-smoke-v2",
+        "market_cache_hash": market_cache_hash,
+        "replay_segment_hash": replay_segment_hash,
+        "dataset_hash": dataset_hash,
+        "drift_reference_dataset_hash": engine.state.drift_reference_dataset_hash,
+        "symbol_signature": symbol_signature,
+        "bar_alignment_policy": str(orchestrator.get("bar_alignment_policy", "close_time_aligned")),
+        "gap_policy": str(orchestrator.get("gap_policy", "ws_gap_tolerance")),
+        "orchestrator_metadata_path": str(orchestrator_path),
     }
 
     lookups = {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using EvoCiv.Status;
 using EvoCivTrader.UI.Status;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -19,7 +20,9 @@ namespace EvoCivTrader.UI
         private float lastUpdateRealtime;
 
         public StatusModel CurrentStatus { get; private set; }
+        public ControlPlaneStatus CurrentTypedStatus { get; private set; }
         public long UpdateSequence { get; private set; }
+        public event Action<ControlPlaneStatus> StatusUpdated;
 
         public bool HasStatus => CurrentStatus != null;
 
@@ -70,7 +73,27 @@ namespace EvoCivTrader.UI
                     yield break;
                 }
 
-                if (!StatusModel.TryParse(request.downloadHandler.text, out StatusModel parsed))
+                string jsonText = request.downloadHandler.text;
+                StatusModel parsed = null;
+                try
+                {
+                    // Typed parse path:
+                    // var status = StatusJson.Parse(jsonText);
+                    // hudPresenter.Render(status);
+                    ControlPlaneStatus status = StatusJson.Parse(jsonText);
+                    CurrentTypedStatus = status;
+                    parsed = ControlPlaneStatusMapper.ToUiStatus(status);
+                    StatusUpdated?.Invoke(status);
+                }
+                catch (Exception)
+                {
+                    if (StatusModel.TryParse(jsonText, out StatusModel legacyParsed))
+                    {
+                        parsed = legacyParsed;
+                    }
+                }
+
+                if (parsed == null)
                 {
                     nextPollDelay = Mathf.Min(maxBackoffSeconds, nextPollDelay * 2.0f);
                     yield break;

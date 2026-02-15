@@ -1,0 +1,64 @@
+{
+  "execution_frozen": true,
+  "frozen_reason": "DATA_STALE",
+  "market_data_ready": false,
+  "feed_quality_state": "STALE",
+  "drift_state": "RED",
+  "drift_score": 0.82,
+  "drift_reason": "market regime mismatch too high (BTCUSDT)",
+  "drift_top_contributors": ["psi", "corr", "jsd"],
+  "drift_reference_profile_id": "driftref-xyz999",
+  "drift_reference_profile_hash": "hash-xyz999",
+  "active_symbols": ["BTCUSDT"],
+  "disabled_symbols": ["SOLUSDT"],
+  "nav_total": 98123.4,
+  "food_total": 5900.0,
+  "go_score_current": 38.0,
+  "turnover_today": 1.0,
+  "fee_drag_today": 0.002,
+  "slippage_drag_today": 0.0025,
+  "trades_today": 1,
+  "venture_quarantine_active": true,
+  "last_market_bar_close_ts": "2026-01-03T09:58:00Z",
+  "staleness_s": 63.1,
+  "settlements": {"villages": 5, "towns": 2, "cities": 1},
+  "admin": {"admin_load": 1.12, "maintenance_multiplier": 1.13, "population_total": 350},
+  "policy_runtime": {
+    "tax_rate": 0.08,
+    "budget_research": 0.15,
+    "budget_scouting": 0.1,
+    "budget_enforcement": 0.4,
+    "budget_automation": 0.25,
+    "risk_aversion": 3,
+    "venture_cap": 0.02,
+    "preset_name": "CONSERVATIVE",
+    "reasons": ["DATA_DEGRADED", "TURNOVER_HIGH"]
+  },
+  "calibration": {
+    "safe_universes": ["btc_only"],
+    "green_threshold": 0.35,
+    "red_threshold": 0.7,
+    "summary_hash": "sum-2"
+  },
+  "binance": {
+    "instance_id": "binance-z9y8x7w6",
+    "restart_count": 2,
+    "feed_quality_state": "STALE",
+    "ws_state": "STALE",
+    "staleness_s": 63.1,
+    "last_kline_close_ts": "2026-01-03T09:58:00Z"
+  },
+  "symbol_feed_states": [
+    {"symbol": "BTCUSDT", "feed_quality_state": "STALE", "staleness_s": 63.1, "gaps_detected_5m": 4, "reason": ""},
+    {"symbol": "SOLUSDT", "feed_quality_state": "STALE", "staleness_s": 63.1, "gaps_detected_5m": 4, "reason": "SYMBOL_DISABLED_STALE"}
+  ],
+  "drift_symbol_states_list": [
+    {"symbol": "BTCUSDT", "drift_state": "RED"},
+    {"symbol": "ETHUSDT", "drift_state": "YELLOW"}
+  ],
+  "farm_budget_rows": [
+    {"farm_type": "CORE_BTC", "budget_remaining": 2, "trades_today": 2, "turnover_per_day": 2.0},
+    {"farm_type": "ADAPTIVE", "budget_remaining": 5, "trades_today": 1, "turnover_per_day": 0.8},
+    {"farm_type": "VENTURE", "budget_remaining": 0, "trades_today": 0, "turnover_per_day": 0.0}
+  ]
+}

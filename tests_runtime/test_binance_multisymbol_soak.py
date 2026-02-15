@@ -55,6 +55,8 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
     )
 
     observed_status_seq: list[int] = []
+    staleness_samples: list[float] = []
+    feed_state_counts: dict[str, int] = {"HEALTHY": 0, "DEGRADED": 0, "STALE": 0, "DOWN": 0}
     reconnects_max = 0
     core_gaps_max = 0
     engine_frozen_samples = 0
@@ -76,6 +78,12 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
             status = _get_json(status_url)
             observed_status_seq.append(int(status.get("status_seq", 0) or 0))
             reconnects_max = max(reconnects_max, int(status.get("reconnects_total", 0) or 0))
+            staleness_raw = status.get("staleness_s")
+            if isinstance(staleness_raw, (int, float)):
+                staleness_samples.append(float(staleness_raw))
+            feed_state = str(status.get("feed_quality_state", "UNKNOWN")).upper()
+            if feed_state in feed_state_counts:
+                feed_state_counts[feed_state] += 1
             symbol_status = status.get("symbol_status", {}) if isinstance(status, dict) else {}
             if isinstance(symbol_status, dict):
                 for sym in ("BTCUSDT", "ETHUSDT"):
@@ -101,6 +109,11 @@ def test_binance_multisymbol_soak_fault_injection() -> None:
             "core_gaps_max": core_gaps_max,
             "symbol_disabled_stale_events": len(incidents),
             "engine_frozen_samples": engine_frozen_samples,
+            "avg_staleness_s": (sum(staleness_samples) / len(staleness_samples)) if staleness_samples else 0.0,
+            "staleness_p95_s": (sorted(staleness_samples)[int(0.95 * (len(staleness_samples) - 1))] if staleness_samples else 0.0),
+            "healthy_pct": (100.0 * feed_state_counts["HEALTHY"] / max(1, sum(feed_state_counts.values()))),
+            "degraded_pct": (100.0 * feed_state_counts["DEGRADED"] / max(1, sum(feed_state_counts.values()))),
+            "stale_pct": (100.0 * (feed_state_counts["STALE"] + feed_state_counts["DOWN"]) / max(1, sum(feed_state_counts.values()))),
         }
         out_path = Path("outputs/ops/ws_soak_report.json")
         out_path.parent.mkdir(parents=True, exist_ok=True)

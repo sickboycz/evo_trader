@@ -1,0 +1,19 @@
+{
+  "market_data_ready": false,
+  "paper_execution_enabled": false,
+  "execution_frozen": true,
+  "frozen_reason": "DATA_STALE",
+  "feed_quality_state": "STALE",
+  "ws_state": "STALE",
+  "staleness_s": 60.0,
+  "last_market_bar_close_ts": "2026-02-14T12:30:00Z",
+  "scores": {
+    "nav_total": 298.5,
+    "food_total": 84.2,
+    "go_score_current": 55.0
+  },
+  "drift": {
+    "drift_state": "RED",
+    "drift_score": 0.91
+  }
+}

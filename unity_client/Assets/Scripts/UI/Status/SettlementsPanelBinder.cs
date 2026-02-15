@@ -5,7 +5,7 @@ using UnityEngine.UI;
 
 namespace EvoCivTrader.UI
 {
-    public class SettlementsPanelBinder : MonoBehaviour
+    public class SettlementsPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
         [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text settlementsText;
@@ -24,12 +24,16 @@ namespace EvoCivTrader.UI
             }
             lastSeq = statusPoller.UpdateSequence;
 
-            if (settlementsText == null)
+            BindStatus(statusPoller.CurrentStatus, statusPoller.CurrentTypedStatus);
+        }
+
+        public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
+        {
+            if (status == null || settlementsText == null)
             {
                 return;
             }
 
-            StatusModel status = statusPoller.CurrentStatus;
             SettlementsModel settlements = status.settlements ?? new SettlementsModel();
             AdminModel admin = status.admin ?? new AdminModel();
             string preset = status.policy_runtime != null ? status.policy_runtime.preset_name : "BALANCED";

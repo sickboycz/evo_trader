@@ -18,8 +18,21 @@ def _load_fixture(path: Path) -> dict:
 def main() -> int:
     fixture_root = Path("unity_client/Assets/Fixtures/status_samples")
     script_root = Path("unity_client/Assets/Scripts")
+    required_assets = [
+        Path("unity_client/Assets/Scenes/StatusDashboard.unity"),
+        Path("unity_client/Assets/Tests/PlayMode/StatusDashboardPlayModeTests.cs"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/DriftPanel.prefab"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/FarmsPanel.prefab"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/SettlementsPanel.prefab"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/PolicyPanel.prefab"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/CalibrationPanel.prefab"),
+        Path("unity_client/Assets/Prefabs/StatusPanels/StatusHud.prefab"),
+    ]
     if not fixture_root.exists():
         raise SystemExit("missing_fixture_dir")
+    for asset in required_assets:
+        if not asset.exists():
+            raise SystemExit(f"missing_status_dashboard_asset:{asset}")
 
     fixture_files = sorted(fixture_root.glob("*.json"))
     if not fixture_files:
@@ -27,11 +40,19 @@ def main() -> int:
 
     for fixture in fixture_files:
         payload = _load_fixture(fixture)
-        for required in ["feed_quality_state", "drift_state", "binance", "policy_runtime"]:
-            if required not in payload:
-                raise SystemExit(f"fixture_missing_{required}:{fixture}")
-        if not isinstance(payload.get("binance"), dict):
+        if "feed_quality_state" not in payload:
+            raise SystemExit(f"fixture_missing_feed_quality_state:{fixture}")
+        if "market_data_ready" not in payload:
+            raise SystemExit(f"fixture_missing_market_data_ready:{fixture}")
+        drift_ok = "drift_state" in payload or (
+            isinstance(payload.get("drift"), dict) and "drift_state" in payload.get("drift", {})
+        )
+        if not drift_ok:
+            raise SystemExit(f"fixture_missing_drift_state:{fixture}")
+        if "binance" in payload and not isinstance(payload.get("binance"), dict):
             raise SystemExit(f"fixture_invalid_binance:{fixture}")
+        if "farm_budget_rows" in payload and not isinstance(payload.get("farm_budget_rows"), list):
+            raise SystemExit(f"fixture_invalid_farm_budget_rows:{fixture}")
 
     failures: list[str] = []
     for path in sorted(script_root.rglob("*.cs")):

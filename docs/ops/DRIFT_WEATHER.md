@@ -28,13 +28,37 @@ Each profile includes:
 
 `run_exec_calibration_multi(...)` writes `reference_profiles_by_mode` into calibration outputs and upserts profile entries in the catalog.
 
+## Dataset hash plumbing (v2.3)
+Run metadata now tracks canonical provenance hashes:
+- `market_cache_hash`
+- `replay_segment_hash`
+- `dataset_hash`
+- `drift_reference_dataset_hash`
+- `symbol_signature`
+- `bar_alignment_policy`
+- `gap_policy`
+
+Engine reads optional orchestrator metadata from:
+- `outputs/ops/orchestrator_metadata.json` (or `ORCHESTRATOR_METADATA_PATH`)
+
+Expected metadata keys:
+- `market_cache_hash`
+- `replay_segment_hash`
+- `dataset_hash`
+- `symbol_signature`
+- `bar_alignment_policy`
+- `gap_policy`
+- `calibration_id`
+
 ## Runtime selection rules
-Engine selects profile deterministically by:
-1. `mode_id` exact match
-2. curated symbols signature match when available
-3. `dataset_hash` exact match preferred
-4. fallback to most recent catalog entry for that mode/signature
-5. deterministic tie-break by catalog order + profile id
+Reference profile selection is deterministic and uses this priority:
+1. exact `mode_id` + exact `symbols_signature` + exact `dataset_hash`
+2. exact `mode_id` + exact `symbols_signature` (latest)
+3. exact `mode_id` (latest)
+
+Tie-breakers:
+- descending `catalog_order`
+- ascending `profile_id`
 
 ## Runtime outputs
 Daily drift report now includes:
@@ -43,7 +67,7 @@ Daily drift report now includes:
 - `reference_mode_id`
 - `reference_dataset_hash`
 
-Control-plane `/status` mirrors these fields for UI binders.
+Control-plane `/status` mirrors these fields for UI binders, and `run_meta.json` persists dataset hash provenance.
 
 ## Operational checks
 - Verify profile catalog exists: `outputs/calibration/drift/reference_profiles/index.json`

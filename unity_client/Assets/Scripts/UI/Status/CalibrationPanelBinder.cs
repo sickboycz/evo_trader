@@ -5,7 +5,7 @@ using UnityEngine.UI;
 
 namespace EvoCivTrader.UI
 {
-    public class CalibrationPanelBinder : MonoBehaviour
+    public class CalibrationPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
         [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text calibrationText;
@@ -24,12 +24,16 @@ namespace EvoCivTrader.UI
             }
             lastSeq = statusPoller.UpdateSequence;
 
-            if (calibrationText == null)
+            BindStatus(statusPoller.CurrentStatus, statusPoller.CurrentTypedStatus);
+        }
+
+        public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
+        {
+            if (status == null || calibrationText == null)
             {
                 return;
             }
 
-            StatusModel status = statusPoller.CurrentStatus;
             CalibrationModel calibration = status.calibration ?? new CalibrationModel();
             string[] safeUniverses = calibration.safe_universes ?? new string[0];
             calibrationText.text = HudPresenter.FormatCalibrationPanel(

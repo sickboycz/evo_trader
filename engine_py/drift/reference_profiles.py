@@ -293,15 +293,27 @@ def select_reference_profile_entry(
     if not mode_matches:
         return None
     exact_signature = [entry for entry in mode_matches if str(entry.get("symbols_signature", "")) == signature]
-    candidates = exact_signature if exact_signature else mode_matches
+    exact_signature_dataset = [
+        entry for entry in exact_signature if str(entry.get("dataset_hash", "")) == str(dataset_hash)
+    ]
 
-    def _key(entry: dict[str, Any]) -> tuple[int, int, str]:
-        exact_dataset = str(entry.get("dataset_hash", "")) == str(dataset_hash)
+    # Priority tiers:
+    # 1) mode + symbol signature + dataset hash
+    # 2) mode + symbol signature (latest)
+    # 3) mode only (latest)
+    if exact_signature_dataset:
+        tier = exact_signature_dataset
+    elif exact_signature:
+        tier = exact_signature
+    else:
+        tier = mode_matches
+
+    def _key(entry: dict[str, Any]) -> tuple[int, str]:
         order = int(entry.get("catalog_order", 0) or 0)
-        # Prefer exact dataset first, then newest catalog order, then profile id for deterministic tie-break.
-        return (0 if exact_dataset else 1, -order, str(entry.get("profile_id", "")))
+        # Newest catalog order first, deterministic tie-break by profile_id.
+        return (-order, str(entry.get("profile_id", "")))
 
-    return sorted(candidates, key=_key)[0]
+    return sorted(tier, key=_key)[0]
 
 
 def load_profile_from_entry(root_dir: Path, entry: dict[str, Any]) -> dict[str, Any] | None:

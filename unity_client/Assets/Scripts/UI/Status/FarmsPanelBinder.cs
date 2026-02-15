@@ -5,7 +5,7 @@ using UnityEngine.UI;
 
 namespace EvoCivTrader.UI
 {
-    public class FarmsPanelBinder : MonoBehaviour
+    public class FarmsPanelBinder : MonoBehaviour, IStatusPanelBinder
     {
         [SerializeField] private StatusPoller statusPoller;
         [SerializeField] private Text farmsText;
@@ -25,7 +25,12 @@ namespace EvoCivTrader.UI
             lastSeq = statusPoller.UpdateSequence;
 
             StatusModel status = statusPoller.CurrentStatus;
-            if (farmsText == null)
+            BindStatus(status, statusPoller.CurrentTypedStatus);
+        }
+
+        public void BindStatus(StatusModel status, EvoCiv.Status.ControlPlaneStatus typedStatus)
+        {
+            if (status == null || farmsText == null)
             {
                 return;
             }

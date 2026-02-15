@@ -1,0 +1,116 @@
+{
+  "market_data_ready": true,
+  "paper_execution_enabled": true,
+  "broker_execution_ready": false,
+  "live_trading_enabled": false,
+  "execution_frozen": false,
+  "feed_quality_state": "HEALTHY",
+  "ws_state": "HEALTHY",
+  "staleness_s": 0.8,
+  "last_market_bar_close_ts": "2026-02-14T12:34:00Z",
+  "last_sim_bar_close_ts": "2026-02-14T12:34:00Z",
+  "policy_runtime": {
+    "preset_name": "BALANCED",
+    "trading_symbol": "BTCUSDT",
+    "stablecoin_quotes": "USDT,USDC,FDUSD"
+  },
+  "active_symbols": [
+    "BTCUSDT",
+    "ETHUSDT"
+  ],
+  "binance": {
+    "instance_id": "binance-abc123",
+    "started_at_ts": "2026-02-14T11:00:00Z",
+    "status_seq": 1280,
+    "restart_count": 0,
+    "feed_quality_state": "HEALTHY",
+    "staleness_s": 0.8,
+    "gaps_detected_5m": 0,
+    "bars_received_5m": 10,
+    "last_kline_close_ts": "2026-02-14T12:34:00Z",
+    "symbol_status": {
+      "BTCUSDT": {
+        "symbol": "BTCUSDT",
+        "ws_state": "HEALTHY",
+        "feed_quality_state": "HEALTHY",
+        "staleness_s": 0.8,
+        "gaps_detected_5m": 0,
+        "bars_received_5m": 10,
+        "last_kline_close_ts": "2026-02-14T12:34:00Z"
+      },
+      "ETHUSDT": {
+        "symbol": "ETHUSDT",
+        "ws_state": "HEALTHY",
+        "feed_quality_state": "HEALTHY",
+        "staleness_s": 0.9,
+        "gaps_detected_5m": 0,
+        "bars_received_5m": 10,
+        "last_kline_close_ts": "2026-02-14T12:34:00Z"
+      }
+    }
+  },
+  "drift": {
+    "drift_state": "GREEN",
+    "drift_score": 0.12
+  },
+  "settlements": {
+    "villages": 4,
+    "towns": 2,
+    "cities": 1,
+    "admin_capacity": 1.5,
+    "admin_load": 0.8,
+    "maintenance_multiplier": 1.12
+  },
+  "farms": {
+    "state_trades_today": 3,
+    "core": {
+      "farm_id": "farm_core_st_000001",
+      "nav": 101.2,
+      "exposure": {
+        "BTCUSDT": 0.55,
+        "ETHUSDT": 0.25
+      },
+      "trades_today": 1,
+      "daily_trade_budget": 4,
+      "budget_remaining": 3,
+      "last_gate_reason": "OK"
+    },
+    "adaptive": {
+      "farm_id": "farm_adaptive_st_000001",
+      "nav": 100.4,
+      "exposure": {
+        "BTCUSDT": 0.1,
+        "ETHUSDT": 0.05
+      },
+      "trades_today": 2,
+      "daily_trade_budget": 6,
+      "budget_remaining": 4,
+      "last_gate_reason": "OK"
+    },
+    "venture": {
+      "farm_id": "farm_venture_st_000001",
+      "nav": 99.9,
+      "exposure": {
+        "BTCUSDT": 0.0
+      },
+      "trades_today": 0,
+      "daily_trade_budget": 10,
+      "budget_remaining": 10,
+      "last_gate_reason": "OK",
+      "venture_quarantined": false
+    }
+  },
+  "scores": {
+    "nav_total": 301.5,
+    "food_total": 88.0,
+    "food_security_index": 1.15,
+    "go_score_current": 78.5,
+    "go_score_rolling_7d": 74.2,
+    "sharpe": 1.2,
+    "calmar": 0.9,
+    "max_drawdown": 0.03,
+    "turnover": 4.0,
+    "fee_drag": 0.001,
+    "slippage_drag": 0.002
+  }
+}

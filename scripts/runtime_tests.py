@@ -9,6 +9,7 @@ from pathlib import Path
 
 from engine_py.core.simcore import Engine, EngineConfig
 from sidecars.binance.config import from_env
+from jsonschema import Draft202012Validator
 
 
 def _get(url: str) -> dict:
@@ -24,6 +25,8 @@ def _post(url: str, payload: dict) -> dict:
 
 
 def main() -> int:
+    status_schema = json.loads(Path("protocol/schemas/status.schema.json").read_text(encoding="utf-8"))
+    status_validator = Draft202012Validator(status_schema)
     expected_symbol = from_env("config/runtime.env").trading_symbol
     artifact_dir = Path("outputs/smoke_replay")
     ops_state = Path("outputs/ops/state_runtime_tests.json")
@@ -69,6 +72,7 @@ def main() -> int:
         time.sleep(0.8)
 
         status = _get("http://127.0.0.1:8093/status")
+        status_validator.validate(status)
         assert "mode" in status and "go_live_state" in status
         assert "binance" in status and "ws_state" in status["binance"]
         assert "market_data_ready" in status

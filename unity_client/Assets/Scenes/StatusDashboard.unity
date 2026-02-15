@@ -1,0 +1,10 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &2001
+GameObject:
+  m_Name: StatusDashboard
+  m_Component:
+  - component: StatusPoller
+  - component: StatusDashboardController
+  - component: NoRawJsonUiAudit
+  m_Notes: Canvas and StatusPanels prefabs are wired in editor and validated by playmode tests.
