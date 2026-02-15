@@ -5,8 +5,20 @@ Unity tests run in GitHub Actions using managed GameCI runners.
 
 Workflow:
 - `.github/workflows/unity-tests.yml`
-- matrix: `EditMode`, `PlayMode`
+- prebuild job + matrix test job (`EditMode`, `PlayMode`)
 - project path: `unity_client`
+
+## Deterministic Prebuild Gate
+Before EditMode/PlayMode tests, CI runs deterministic asset rebuild and a git diff gate:
+1. `game-ci/unity-builder` executes `EvoCiv.Editor.StatusDashboardBuilder.BuildAll`.
+2. `scripts/unity_ci_prebuild.sh --skip-build` writes evidence:
+   - `outputs/ops/unity_asset_build_evidence.json`
+3. CI runs:
+   - `git status --porcelain -- unity_client/`
+   - fails if any diff is produced.
+
+Failure message:
+- `Unity asset rebuild produced changes; commit generated assets or fix determinism.`
 
 ## Required Secrets
 Preferred:
@@ -43,7 +55,9 @@ Local true headless (requires Unity installed and `UNITY_EXECUTABLE`):
 
 Optional asset regeneration:
 - `make unity_build_assets`
+- `make unity_ci_prebuild`
 
 ## Failure Behavior
 - `unity-tests.yml` fails the pipeline on any EditMode/PlayMode test failure.
+- `unity-tests.yml` also fails if deterministic prebuild produces a diff in `unity_client/`.
 - Python-side `verify_all` remains local-safe and does not require a Unity installation.

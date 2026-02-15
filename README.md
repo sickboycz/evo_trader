@@ -86,6 +86,7 @@ Required CI secrets:
 Local true headless Unity tests (if Unity is installed):
 ```bash
 export UNITY_EXECUTABLE=/path/to/Unity
+make unity_ci_prebuild
 make unity_tests_headless
 ```
 

@@ -14,7 +14,7 @@ fi
 mkdir -p outputs/unity
 
 # Build/wire dashboard assets before test execution.
-"$(pwd)/scripts/unity_build_assets.sh"
+"$(pwd)/scripts/unity_ci_prebuild.sh"
 
 "${UNITY_EXE}" \
   -batchmode \

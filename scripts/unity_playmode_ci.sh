@@ -13,13 +13,8 @@ fi
 
 mkdir -p outputs/unity
 
-"${UNITY_EXE}" \
-  -batchmode \
-  -nographics \
-  -projectPath "$(pwd)/unity_client" \
-  -executeMethod EvoCiv.Editor.StatusDashboardBuilder.BuildAll \
-  -logFile "$(pwd)/outputs/unity/build-assets.log" \
-  -quit
+export UNITY_EXECUTABLE="${UNITY_EXE}"
+"$(pwd)/scripts/unity_ci_prebuild.sh"
 
 "${UNITY_EXE}" \
   -batchmode \

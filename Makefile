@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch build_reference_profiles unity_status_smoke unity_playmode_tests unity_tests_headless unity_build_assets smoke_e2e runtime_tests runtime_chaos ws_soak ws_soak_trend ws_soak_gate ws_baseline_7d ws_baseline_30d ws_soak_gate_7d soak_runtime verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch build_reference_profiles unity_status_smoke unity_playmode_tests unity_tests_headless unity_build_assets unity_ci_prebuild smoke_e2e runtime_tests runtime_chaos ws_soak ws_soak_trend ws_soak_gate ws_baseline_7d ws_baseline_30d ws_soak_gate_7d soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -59,6 +59,9 @@ unity_playmode_tests: bootstrap
 
 unity_build_assets:
 	./scripts/unity_build_assets.sh
+
+unity_ci_prebuild:
+	./scripts/unity_ci_prebuild.sh
 
 unity_tests_headless:
 	./scripts/unity_headless_tests.sh
