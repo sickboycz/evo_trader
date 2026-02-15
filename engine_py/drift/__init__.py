@@ -1,1 +1,1 @@
-"""Drift metrics and go-live gating."""
+"""Drift metrics, go-live gating, and reference profile utilities."""

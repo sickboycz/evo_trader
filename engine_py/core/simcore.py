@@ -38,7 +38,12 @@ from engine_py.feed_quality import (
     classify_feed_quality,
     worse_feed_quality,
 )
-from engine_py.drift.metrics import compute_drift_report, export_drift_reports
+from engine_py.drift.metrics import compute_drift_report, compute_drift_report_against_profile, export_drift_reports
+from engine_py.drift.reference_profiles import (
+    load_profile_from_entry,
+    load_reference_catalog,
+    select_reference_profile_entry,
+)
 from engine_py.policy.policy_engine import (
     PolicyConfig,
     PolicyVector,
@@ -260,6 +265,11 @@ class Engine:
         self._drift_series: dict[str, list[float]] = {}
         self._latest_drift_report: dict[str, Any] = {}
         self._last_drift_state_emitted: str = "GREEN"
+        self._drift_reference_profile: dict[str, Any] | None = None
+        self._drift_reference_profile_id: str | None = None
+        self._drift_reference_profile_hash: str | None = None
+        self._drift_reference_mode_id: str | None = None
+        self._drift_reference_dataset_hash: str | None = None
         self._reference_days_fallback = max(1, int(os.environ.get("DRIFT_REFERENCE_DAYS_FALLBACK", "7")))
         default_ref_window = max(30, int((24 * 60 * self._reference_days_fallback) / max(1, self.config.sim_tick_minutes)))
         self._drift_reference_window = int(os.environ.get("DRIFT_REFERENCE_WINDOW", str(default_ref_window)))
@@ -336,6 +346,7 @@ class Engine:
         else:
             self._configured_symbols = curated if curated else (f"BTC{quote}", f"ETH{quote}")
         self._configured_symbols = tuple(list(dict.fromkeys(self._configured_symbols)))
+        self._load_reference_profile()
 
         core_weight = float(os.environ.get("CORE_BTC_WEIGHT", "0.80"))
         adaptive_weight = float(os.environ.get("ADAPTIVE_WEIGHT", "0.15"))
@@ -434,6 +445,10 @@ class Engine:
             "low_turnover": 0.5,
             "robustness": 0.5,
         }
+        self.state.drift_reference_profile_id = self._drift_reference_profile_id
+        self.state.drift_reference_profile_hash = self._drift_reference_profile_hash
+        self.state.drift_reference_mode_id = self._drift_reference_mode_id or self._drift_mode_id()
+        self.state.drift_reference_dataset_hash = self._drift_reference_dataset_hash or self._drift_dataset_hash()
         init_derived = self._apply_policy_runtime(self._policy_current)
         self.state.policy_current = self._policy_current.to_dict()
         self.state.policy_reasons = list(self._policy_reason_codes)
@@ -573,6 +588,49 @@ class Engine:
         if red <= green:
             return (0.35, 0.70)
         return (green, red)
+
+    def _drift_mode_id(self) -> str:
+        if self._universe_mode == "btc_only":
+            return "btc_only"
+        if self._universe_mode == "btc_eth":
+            return "btc_eth"
+        if len(self._configured_symbols) <= 3:
+            return "curated_small"
+        return "curated_medium"
+
+    def _drift_dataset_hash(self) -> str:
+        configured = ",".join(sorted(self._configured_symbols))
+        explicit = os.environ.get("DRIFT_DATASET_HASH", "").strip()
+        if explicit:
+            return explicit
+        digest = hashlib.sha256(f"{self._drift_mode_id()}|{configured}|{self.seed}".encode("utf-8")).hexdigest()
+        return digest[:16]
+
+    def _load_reference_profile(self) -> None:
+        root = Path(os.environ.get("DRIFT_REFERENCE_PROFILE_ROOT", "outputs/calibration/drift/reference_profiles"))
+        index_path = root / "index.json"
+        catalog = load_reference_catalog(index_path)
+        entries = catalog.get("profiles", []) if isinstance(catalog, dict) else []
+        if not isinstance(entries, list) or not entries:
+            return
+        mode_id = self._drift_mode_id()
+        dataset_hash = self._drift_dataset_hash()
+        selected = select_reference_profile_entry(
+            [entry for entry in entries if isinstance(entry, dict)],
+            mode_id=mode_id,
+            symbols=list(self._configured_symbols),
+            dataset_hash=dataset_hash,
+        )
+        if selected is None:
+            return
+        profile = load_profile_from_entry(root, selected)
+        if not isinstance(profile, dict):
+            return
+        self._drift_reference_profile = profile
+        self._drift_reference_profile_id = str(profile.get("profile_id", "")) or None
+        self._drift_reference_profile_hash = str(profile.get("profile_hash", "")) or None
+        self._drift_reference_mode_id = str(profile.get("mode_id", mode_id))
+        self._drift_reference_dataset_hash = str(profile.get("dataset_hash", dataset_hash))
 
     @staticmethod
     def _load_policy_schema() -> dict[str, Any] | None:
@@ -925,20 +983,38 @@ class Engine:
         return selected[:slots]
 
     def _update_drift_state(self) -> None:
-        report = compute_drift_report(
-            self._drift_reference_returns,
-            self._drift_current_returns,
-            green_threshold=self._drift_green_threshold,
-            red_threshold=self._drift_red_threshold,
-            w_jsd=self._drift_weights["jsd"],
-            w_psi=self._drift_weights["psi"],
-            w_corr=self._drift_weights["corr"],
-            w_vol_ratio=self._drift_weights["vol_ratio"],
-        )
+        if self._drift_reference_profile is not None:
+            report = compute_drift_report_against_profile(
+                self._drift_reference_profile,
+                self._drift_current_returns,
+                green_threshold=self._drift_green_threshold,
+                red_threshold=self._drift_red_threshold,
+                w_jsd=self._drift_weights["jsd"],
+                w_psi=self._drift_weights["psi"],
+                w_corr=self._drift_weights["corr"],
+                w_vol_ratio=self._drift_weights["vol_ratio"],
+            )
+        else:
+            report = compute_drift_report(
+                self._drift_reference_returns,
+                self._drift_current_returns,
+                green_threshold=self._drift_green_threshold,
+                red_threshold=self._drift_red_threshold,
+                w_jsd=self._drift_weights["jsd"],
+                w_psi=self._drift_weights["psi"],
+                w_corr=self._drift_weights["corr"],
+                w_vol_ratio=self._drift_weights["vol_ratio"],
+            )
         self._latest_drift_report = dict(report)
         self.state.drift_score = float(report.get("drift_score", 0.0))
         self.state.drift_state = str(report.get("drift_state", "GREEN")).upper()
         self.state.drift_reason = str(report.get("reason", ""))
+        self.state.drift_reference_profile_id = str(report.get("reference_profile_id") or self._drift_reference_profile_id or "")
+        self.state.drift_reference_profile_hash = str(report.get("reference_profile_hash") or self._drift_reference_profile_hash or "")
+        self.state.drift_reference_mode_id = str(report.get("reference_mode_id") or self._drift_reference_mode_id or self._drift_mode_id())
+        self.state.drift_reference_dataset_hash = str(
+            report.get("reference_dataset_hash") or self._drift_reference_dataset_hash or self._drift_dataset_hash()
+        )
         symbol_states_raw = report.get("symbol_metrics", {})
         if isinstance(symbol_states_raw, dict):
             self.state.drift_symbol_states = {
@@ -978,6 +1054,10 @@ class Engine:
             "drift_score": self.state.drift_score,
             "reason": self.state.drift_reason,
             "symbols": list(self.state.active_symbols),
+            "reference_profile_id": self.state.drift_reference_profile_id,
+            "reference_profile_hash": self.state.drift_reference_profile_hash,
+            "reference_mode_id": self.state.drift_reference_mode_id,
+            "reference_dataset_hash": self.state.drift_reference_dataset_hash,
             "metrics": dict(self._latest_drift_report.get("metrics", {})),
             "symbol_metrics": dict(self._latest_drift_report.get("symbol_metrics", {})),
             "top_contributors": list(self.state.drift_top_contributors),
@@ -2572,6 +2652,10 @@ class Engine:
                 "drift_reason": self.state.drift_reason,
                 "drift_top_contributors": list(self.state.drift_top_contributors),
                 "drift_symbol_states": dict(self.state.drift_symbol_states),
+                "drift_reference_profile_id": self.state.drift_reference_profile_id,
+                "drift_reference_profile_hash": self.state.drift_reference_profile_hash,
+                "drift_reference_mode_id": self.state.drift_reference_mode_id,
+                "drift_reference_dataset_hash": self.state.drift_reference_dataset_hash,
                 "symbol_feed_quality": dict(self.state.symbol_feed_quality),
                 "disabled_symbols": list(self.state.disabled_symbols),
                 "active_symbol_scores": dict(self.state.active_symbol_scores),

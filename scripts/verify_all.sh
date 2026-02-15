@@ -8,6 +8,7 @@ make secret_hygiene
 make calibration
 make calibrate_exec
 make smoke_unity
+make unity_status_smoke
 make lint_unity
 make smoke_e2e
 make runtime_tests

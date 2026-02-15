@@ -48,6 +48,8 @@ python scripts/calibration_batch_v21.py --out-dir outputs/calibration --seeds 7,
 - `outputs/calibration/recommended_defaults_multi.json`
 - `outputs/calibration/recommended_drift_thresholds.json`
 - `outputs/calibration/safe_universes.json`
+- `outputs/calibration/drift/reference_profiles/index.json`
+- `outputs/calibration/drift/reference_profiles/<mode_id>/<profile_id>.json|md`
 - Contains per-point/per-seed metrics and `recommended_defaults` + `safe_ranges`.
 - Multi-symbol calibration summary includes:
   - `modes`: `btc_only`, `btc_eth`, `curated_list_small`, `curated_list_medium`
@@ -59,6 +61,12 @@ python scripts/calibration_batch_v21.py --out-dir outputs/calibration --seeds 7,
   - `metrics_step.csv` (NAV/Food curves + live score context)
   - `metrics_day.csv` (daily risk/turnover/drag + Go Score)
   - `council/minutes_YYYY-MM-DD.md|json`
+  - `drift/drift_report_YYYY-MM-DD.json|md` now includes selected reference profile id/hash.
+
+Reference profile refresh:
+```bash
+make build_reference_profiles
+```
 
 ## Metrics Reviewed
 - Sharpe, Sortino, Calmar

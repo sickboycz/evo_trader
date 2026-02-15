@@ -38,23 +38,32 @@ def start_control_plane(port: int, artifact_dir: Path, ops_state: Path, binance_
     )
 
 
-def start_binance(port: int, seed: int, symbol: str) -> subprocess.Popen:
+def start_binance(port: int, seed: int, symbol: str, symbols: str = "", fault_inject: str = "") -> subprocess.Popen:
+    cmd = [
+        ".venv/bin/python",
+        "-m",
+        "sidecars.binance.app",
+        "--serve",
+        "--port",
+        str(port),
+        "--seed",
+        str(seed),
+        "--symbol",
+        symbol,
+    ]
+    if symbols:
+        cmd.extend(["--symbols", symbols])
+    if fault_inject:
+        cmd.extend(["--fault-inject", fault_inject])
+    env = os.environ.copy()
+    if fault_inject:
+        env["ALLOW_FAULT_INJECT"] = "1"
     return subprocess.Popen(
-        [
-            ".venv/bin/python",
-            "-m",
-            "sidecars.binance.app",
-            "--serve",
-            "--port",
-            str(port),
-            "--seed",
-            str(seed),
-            "--symbol",
-            symbol,
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
 
 
@@ -88,7 +97,8 @@ def main() -> int:
 
     binance_status_url = f"http://127.0.0.1:{binance_port}/status"
     control_plane = start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url)
-    binance = start_binance(binance_port, seed=29, symbol=expected_symbol)
+    symbols = f"{expected_symbol},ETHUSDT,SOLUSDT"
+    binance = start_binance(binance_port, seed=29, symbol=expected_symbol, symbols=symbols)
 
     rng = random.Random(29)
     try:
@@ -113,7 +123,7 @@ def main() -> int:
             )
             assert frozen_status is not None, "engine/control-plane did not freeze within 2s after sidecar kill"
 
-            binance = start_binance(binance_port, seed=31, symbol=expected_symbol)
+            binance = start_binance(binance_port, seed=31, symbol=expected_symbol, symbols=symbols)
             recovered_status = wait_for_condition(
                 lambda: (
                     status
@@ -127,6 +137,72 @@ def main() -> int:
                 timeout_s=6.0,
             )
             assert recovered_status is not None, "sidecar restart was not detected or feed did not recover"
+
+            # Non-core symbol fault should degrade but keep execution unfrozen.
+            binance = restart(
+                binance,
+                lambda: start_binance(
+                    binance_port,
+                    seed=33,
+                    symbol=expected_symbol,
+                    symbols=symbols,
+                    fault_inject="drop_symbol=SOLUSDT",
+                ),
+            )
+            noncore_status = wait_for_condition(
+                lambda: (
+                    status
+                    if (
+                        (status := get_json(f"http://127.0.0.1:{cp_port}/status")).get("execution_frozen") is False
+                        and status.get("feed_quality_state") in {"HEALTHY", "DEGRADED"}
+                    )
+                    else None
+                ),
+                timeout_s=3.0,
+            )
+            assert noncore_status is not None, "non-core symbol fault unexpectedly froze execution"
+
+            # Core symbol fault should freeze quickly.
+            binance = restart(
+                binance,
+                lambda: start_binance(
+                    binance_port,
+                    seed=37,
+                    symbol=expected_symbol,
+                    symbols=symbols,
+                    fault_inject=f"drop_symbol={expected_symbol}",
+                ),
+            )
+            core_fault_status = wait_for_condition(
+                lambda: (
+                    status
+                    if (
+                        (status := get_json(f"http://127.0.0.1:{cp_port}/status")).get("execution_frozen") is True
+                        and status.get("feed_quality_state") in {"STALE", "DOWN"}
+                    )
+                    else None
+                ),
+                timeout_s=2.0,
+            )
+            assert core_fault_status is not None, "core symbol fault did not freeze execution within 2s"
+
+            # Recover to healthy/degraded after removing faults.
+            binance = restart(
+                binance,
+                lambda: start_binance(binance_port, seed=41, symbol=expected_symbol, symbols=symbols),
+            )
+            restored = wait_for_condition(
+                lambda: (
+                    status
+                    if (
+                        (status := get_json(f"http://127.0.0.1:{cp_port}/status")).get("execution_frozen") is False
+                        and status.get("feed_quality_state") in {"HEALTHY", "DEGRADED"}
+                    )
+                    else None
+                ),
+                timeout_s=5.0,
+            )
+            assert restored is not None, "status did not recover after clearing core fault"
 
         for idx in range(args.cycles):
             status = get_json(f"http://127.0.0.1:{cp_port}/status")
@@ -151,7 +227,10 @@ def main() -> int:
                         lambda: start_control_plane(cp_port, artifact_dir, ops_state, binance_status_url),
                     )
                 else:
-                    binance = restart(binance, lambda: start_binance(binance_port, seed=29, symbol=expected_symbol))
+                    binance = restart(
+                        binance,
+                        lambda: start_binance(binance_port, seed=29, symbol=expected_symbol, symbols=symbols),
+                    )
                 time.sleep(0.5)
 
     finally:

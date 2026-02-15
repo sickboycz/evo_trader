@@ -24,4 +24,6 @@
      - RED on non-core => symbol disabled, core keeps running
    - advisory council decisions by default (`COUNCIL_AUTOPILOT=0`)
    - settlements/admin ladder is active but non-trading
+   - Unity panels are bound to `/status` via typed status model/poller; stale UI data banner appears when polling falls behind
+   - drift weather comparisons use persisted reference profiles (see `docs/ops/DRIFT_WEATHER.md`)
 6. Resume once checklist is green.

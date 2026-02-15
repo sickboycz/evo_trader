@@ -4,7 +4,7 @@ VENV ?= .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch smoke_e2e runtime_tests runtime_chaos soak_runtime verify_all clean
+.PHONY: bootstrap test smoke_replay check_charters check_config check_config_full secret_hygiene smoke_unity lint_unity calibration calibrate_exec calibrate_batch build_reference_profiles unity_status_smoke smoke_e2e runtime_tests runtime_chaos ws_soak soak_runtime verify_all clean
 
 $(VENV)/bin/activate:
 	$(PYTHON) -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'
@@ -48,6 +48,12 @@ calibrate_exec: bootstrap
 calibrate_batch: bootstrap
 	$(PY) scripts/calibration_batch_v21.py --out-dir outputs/calibration
 
+build_reference_profiles: bootstrap
+	$(PY) scripts/build_reference_profiles.py --out-dir outputs/calibration
+
+unity_status_smoke: bootstrap
+	$(PY) scripts/unity_status_smoke.py
+
 smoke_e2e: bootstrap
 	./scripts/e2e_smoke.sh
 
@@ -56,6 +62,13 @@ runtime_tests: bootstrap
 
 runtime_chaos: bootstrap
 	./scripts/runtime_chaos_tests.sh
+
+ws_soak: bootstrap
+	@if [[ "$${RUN_LIVE_TESTS:-0}" == "1" ]]; then \
+		$(PY) -m pytest -q tests_runtime/test_binance_multisymbol_soak.py ; \
+	else \
+		echo "ws_soak_skipped RUN_LIVE_TESTS=0"; \
+	fi
 
 soak_runtime: bootstrap
 	./scripts/verify_soak.sh

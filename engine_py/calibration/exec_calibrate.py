@@ -4,9 +4,12 @@ import argparse
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from engine_py.core.simcore import Engine
+from engine_py.drift.reference_profiles import build_reference_profile, upsert_reference_profile
 from engine_py.execution.fill_models import ExecutionConfig
 from engine_py.risk.metrics import calmar, max_drawdown, sharpe, sortino, turnover, volatility
 
@@ -118,6 +121,12 @@ def _run_point_for_mode(
         "data_degraded": len([evt for evt in engine.state.events if evt.get("type") == "DATA_DEGRADED"]),
         "feed_frozen": len([evt for evt in engine.state.events if evt.get("type") == "ENGINE_FROZEN"]),
     }
+    reference_returns_by_symbol: dict[str, list[float]] = {}
+    drift_series = getattr(engine, "_drift_series", {})
+    if isinstance(drift_series, dict):
+        for symbol, values in drift_series.items():
+            if isinstance(symbol, str) and isinstance(values, list):
+                reference_returns_by_symbol[symbol] = [float(value) for value in values[-240:]]
 
     return {
         "seed": seed,
@@ -136,6 +145,7 @@ def _run_point_for_mode(
         "go_score_median": round(_median(go_scores), 6) if go_scores else 0.0,
         "incident_counts": incidents,
         "drift_state_distribution": drift_state_distribution,
+        "reference_returns_by_symbol": reference_returns_by_symbol,
     }
 
 
@@ -324,6 +334,54 @@ def _run_mode_summary(
     }
 
 
+def _mode_id_for_reference(mode: str) -> str:
+    mapping = {
+        "btc_only": "btc_only",
+        "btc_eth": "btc_eth",
+        "curated_list_small": "curated_small",
+        "curated_list_medium": "curated_medium",
+    }
+    return mapping.get(mode, mode)
+
+
+def _aggregate_reference_returns(best_runs: list[dict[str, Any]], top_n: int = 3) -> dict[str, list[float]]:
+    ranked = sorted(
+        best_runs,
+        key=lambda run: (
+            -float(run.get("stability_score", 0.0)),
+            float(run.get("max_dd", 0.0)),
+            float(run.get("turnover", 0.0)),
+            int(run.get("seed", 0)),
+        ),
+    )
+    selected = ranked[: max(1, min(top_n, len(ranked)))]
+    symbols = sorted(
+        {
+            symbol
+            for run in selected
+            for symbol in (run.get("reference_returns_by_symbol", {}) or {}).keys()
+            if isinstance(symbol, str)
+        }
+    )
+    aggregated: dict[str, list[float]] = {}
+    for symbol in symbols:
+        per_run = [
+            [float(value) for value in (run.get("reference_returns_by_symbol", {}) or {}).get(symbol, [])]
+            for run in selected
+        ]
+        per_run = [series for series in per_run if series]
+        if not per_run:
+            continue
+        min_len = min(len(series) for series in per_run)
+        if min_len <= 0:
+            continue
+        merged: list[float] = []
+        for idx in range(min_len):
+            merged.append(_median([series[idx] for series in per_run]))
+        aggregated[symbol] = [round(value, 10) for value in merged[-240:]]
+    return aggregated
+
+
 def run_exec_calibration_multi(
     out_summary_path: Path,
     out_defaults_path: Path,
@@ -391,6 +449,44 @@ def run_exec_calibration_multi(
         "safe_universes": safe_universes,
         "recommended_drift_thresholds": recommended_drift_thresholds,
     }
+    pre_profile_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    payload["summary_hash"] = pre_profile_hash
+
+    profiles_root = out_summary_path.parent / "drift" / "reference_profiles"
+    calibration_id = f"calib-multi-{pre_profile_hash[:12]}"
+    reference_window = {
+        "start_iso": datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "end_iso": (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=int(steps))).isoformat().replace("+00:00", "Z"),
+    }
+    profile_by_mode: dict[str, dict[str, str]] = {}
+    for row in mode_rows:
+        mode_name = str(row.get("mode", "unknown"))
+        mode_ref = _mode_id_for_reference(mode_name)
+        best_row = row.get("results", [])[0] if isinstance(row.get("results"), list) and row.get("results") else {}
+        best_runs = best_row.get("runs", []) if isinstance(best_row, dict) else []
+        returns_by_symbol = _aggregate_reference_returns(best_runs if isinstance(best_runs, list) else [])
+        if not returns_by_symbol:
+            # Fallback baseline guarantees profile presence for runtime deterministic selection.
+            returns_by_symbol = {"BTCUSDT": [0.0 for _ in range(max(32, int(steps)))]}
+        curated_symbols = row.get("curated_symbols", [])
+        symbols_sig = ",".join(sorted([str(symbol) for symbol in curated_symbols if isinstance(symbol, str)]))
+        dataset_hash = hashlib.sha256(f"{mode_ref}|{symbols_sig}|{steps}".encode("utf-8")).hexdigest()[:16]
+        profile = build_reference_profile(
+            mode_id=mode_ref,
+            dataset_hash=dataset_hash,
+            calibration_id=calibration_id,
+            reference_window=reference_window,
+            returns_by_symbol=returns_by_symbol,
+        )
+        _json_path, _md_path, _index_path, entry = upsert_reference_profile(profiles_root, profile)
+        profile_by_mode[mode_name] = {
+            "reference_profile_id": str(profile.get("profile_id", "")),
+            "profile_hash": str(profile.get("profile_hash", "")),
+            "mode_id": mode_ref,
+            "dataset_hash": dataset_hash,
+            "catalog_entry": str(entry.get("file_json", "")),
+        }
+    payload["reference_profiles_by_mode"] = profile_by_mode
     summary_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     payload["summary_hash"] = summary_hash
 
@@ -400,12 +496,14 @@ def run_exec_calibration_multi(
         "safe_universes": safe_universes,
         "recommended_drift_thresholds": recommended_drift_thresholds,
         "recommended_defaults_by_mode": {row["mode"]: row["recommended_defaults"] for row in mode_rows},
+        "reference_profiles_by_mode": profile_by_mode,
         "summary_hash": summary_hash,
     }
     drift_payload = {
         "schema_version": "1.0.0",
         "type": "recommended_drift_thresholds",
         "recommended_drift_thresholds": recommended_drift_thresholds,
+        "reference_profiles_by_mode": profile_by_mode,
         "summary_hash": summary_hash,
     }
     safe_payload = {

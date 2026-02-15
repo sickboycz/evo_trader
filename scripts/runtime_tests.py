@@ -82,6 +82,8 @@ def main() -> int:
         assert "status_seq" in status["binance"]
         assert "restart_count" in status["binance"]
         assert "symbols_available" in status["binance"]
+        assert "drift_reference_profile_id" in status
+        assert "calibration" in status
 
         forecast = _get("http://127.0.0.1:8093/forecast")
         assert forecast["forecast"] in {"favorable", "neutral", "defensive"}
@@ -186,6 +188,9 @@ def main() -> int:
         assert len(day1_core_fills) <= 4
         assert (multi_day_dir / "drift" / "drift_report_2026-01-01.json").exists()
         assert (multi_day_dir / "drift" / "drift_report_2026-01-02.json").exists()
+        report_day2 = json.loads((multi_day_dir / "drift" / "drift_report_2026-01-02.json").read_text(encoding="utf-8"))
+        assert "reference_profile_id" in report_day2
+        assert "reference_profile_hash" in report_day2
         assert multi_day.state.villages_count >= 1
         assert multi_day.state.towns_count >= 1
         assert multi_day.state.cities_count >= 1

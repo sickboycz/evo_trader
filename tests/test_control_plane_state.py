@@ -225,3 +225,56 @@ def test_control_plane_detects_sidecar_restart_by_instance_id(tmp_path: Path) ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_control_plane_noncore_stale_does_not_freeze_core(tmp_path: Path) -> None:
+    artifact_dir = tmp_path / "artifacts"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "drift_report.json").write_text(
+        '{"go_live_state":"green","paper_only":false,"reasons":[],"metrics":{}}',
+        encoding="utf-8",
+    )
+    ws_payload = {
+        "instance_id": "binance-3",
+        "started_at_ts": "2026-01-01T00:00:00Z",
+        "status_seq": 2,
+        "ws_state": "STALE",
+        "feed_quality_state": "STALE",
+        "staleness_s": 9999.0,
+        "gaps_detected_5m": 4,
+        "last_kline_close_ts": "2026-01-01T00:02:00Z",
+        "symbol_status": {
+            "BTCUSDT": {"ws_state": "HEALTHY", "staleness_s": 0.5, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:02:00Z"},
+            "ETHUSDT": {"ws_state": "HEALTHY", "staleness_s": 0.7, "gaps_detected_5m": 0, "last_kline_close_ts": "2026-01-01T00:02:00Z"},
+            "SOLUSDT": {"ws_state": "STALE", "staleness_s": 9999.0, "gaps_detected_5m": 4, "last_kline_close_ts": "2026-01-01T00:00:00Z"},
+        },
+    }
+
+    class _BinanceStatusHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(ws_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _BinanceStatusHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        state = ControlPlaneState(
+            artifact_dir=artifact_dir,
+            ops_state_path=tmp_path / "state.json",
+            binance_status_url=f"http://127.0.0.1:{server.server_port}/status",
+        )
+        state.switch_mode("paper")
+        payload = state.status_payload()
+        assert payload["execution_frozen"] is False
+        assert payload["feed_quality_state"] == "DEGRADED"
+    finally:
+        server.shutdown()
+        server.server_close()

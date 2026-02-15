@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import csv
 import json
+import os
 import threading
 import time
 import uuid
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from engine_py.feed_quality import (
     FEED_QUALITY_DEGRADED,
+    FEED_QUALITY_DOWN,
     FEED_QUALITY_HEALTHY,
     FEED_QUALITY_STALE,
     FeedQualityConfig,
@@ -106,7 +108,7 @@ class ReplayBarStream:
 
 
 class MultiSymbolStream:
-    def __init__(self, symbols: list[str], make_stream_for_symbol, mode: str) -> None:
+    def __init__(self, symbols: list[str], make_stream_for_symbol, mode: str, fault_inject: dict[str, Any] | None = None) -> None:
         if not symbols:
             raise ValueError("symbols required")
         self.symbols = list(dict.fromkeys(symbols))
@@ -117,17 +119,61 @@ class MultiSymbolStream:
         self._started_at_ts = _utc_now_iso()
         self._status_seq = 0
         self._last_status_emit_ts: float | None = None
+        self._fault_inject = dict(fault_inject or {})
+        self._fault_enabled = _parse_bool(self._fault_inject.get("enabled", False))
+        self._fault_drop_symbols = {str(symbol).upper() for symbol in self._fault_inject.get("drop_symbols", [])}
+        self._fault_delay_ms = max(0, int(self._fault_inject.get("delay_ms", 0) or 0))
+        self._fault_disconnect_every_s = max(0.0, float(self._fault_inject.get("disconnect_every_s", 0.0) or 0.0))
+        self._fault_corrupt_rate = max(0.0, min(1.0, float(self._fault_inject.get("corrupt_payload_rate", 0.0) or 0.0)))
+        self._fault_started_wall_ts = time.time()
+        self._fault_last_disconnect_wall_ts = self._fault_started_wall_ts
+        self._fault_disconnect_until_wall_ts = 0.0
+        self._fault_reconnects_total = 0
+        self._fault_parse_errors_total = 0
+        self._fault_call_count = 0
 
     def start_background(self) -> None:
         for stream in self._streams.values():
             if hasattr(stream, "start_background"):
                 stream.start_background()
 
+    def _fault_disconnect_active(self, now_ts: float) -> bool:
+        if not self._fault_enabled or self._fault_disconnect_every_s <= 0.0:
+            return False
+        if (now_ts - self._fault_last_disconnect_wall_ts) >= self._fault_disconnect_every_s:
+            self._fault_last_disconnect_wall_ts = now_ts
+            self._fault_disconnect_until_wall_ts = now_ts + min(1.0, max(0.2, self._fault_disconnect_every_s * 0.2))
+            self._fault_reconnects_total += 1
+        return now_ts < self._fault_disconnect_until_wall_ts
+
+    def _fault_should_corrupt(self) -> bool:
+        if not self._fault_enabled or self._fault_corrupt_rate <= 0.0:
+            return False
+        self._fault_call_count += 1
+        stride = max(1, int(round(1.0 / self._fault_corrupt_rate)))
+        return self._fault_call_count % stride == 0
+
     def next_bar(self, symbol: str | None = None) -> RuntimeBar:
+        now_ts = time.time()
+        if self._fault_delay_ms > 0:
+            time.sleep(self._fault_delay_ms / 1000.0)
+        if self._fault_disconnect_active(now_ts):
+            raise ValueError("fault_disconnect_cycle")
         if symbol is not None and symbol in self._streams:
+            requested = symbol.upper()
+            if self._fault_enabled and requested in self._fault_drop_symbols:
+                raise ValueError(f"fault_drop_symbol:{requested}")
+            if self._fault_should_corrupt():
+                self._fault_parse_errors_total += 1
+                raise ValueError("fault_corrupt_payload")
             return self._streams[symbol].next_bar()
         selected = self.symbols[self._rr_index % len(self.symbols)]
         self._rr_index += 1
+        if self._fault_enabled and selected in self._fault_drop_symbols:
+            raise ValueError(f"fault_drop_symbol:{selected}")
+        if self._fault_should_corrupt():
+            self._fault_parse_errors_total += 1
+            raise ValueError("fault_corrupt_payload")
         return self._streams[selected].next_bar()
 
     def status(self) -> dict[str, Any]:
@@ -140,6 +186,7 @@ class MultiSymbolStream:
         reconnect_values: list[int] = []
         parse_error_values: list[int] = []
         last_close_candidates: list[str] = []
+        disconnect_active = self._fault_disconnect_active(self._last_status_emit_ts)
         for symbol in self.symbols:
             stream = self._streams[symbol]
             if hasattr(stream, "status"):
@@ -160,6 +207,17 @@ class MultiSymbolStream:
                     "gaps_detected_total": 0,
                     "latest_ts": None,
                 }
+            if disconnect_active:
+                payload["ws_state"] = FEED_QUALITY_DOWN
+                payload["feed_quality_state"] = FEED_QUALITY_DOWN
+                payload["staleness_s"] = max(float(payload.get("staleness_s", 0.0) or 0.0), 9999.0)
+                payload["fault_reason"] = "disconnect_cycle"
+            elif self._fault_enabled and symbol in self._fault_drop_symbols:
+                payload["ws_state"] = FEED_QUALITY_STALE
+                payload["feed_quality_state"] = FEED_QUALITY_STALE
+                payload["staleness_s"] = max(float(payload.get("staleness_s", 0.0) or 0.0), 9999.0)
+                payload["gaps_detected_5m"] = max(int(payload.get("gaps_detected_5m", 0) or 0), 4)
+                payload["fault_reason"] = "drop_symbol"
             feed = str(payload.get("feed_quality_state", payload.get("ws_state", FEED_QUALITY_STALE))).upper()
             per_symbol[symbol] = payload
             worst = worse_feed_quality(worst, feed)
@@ -187,9 +245,17 @@ class MultiSymbolStream:
             "staleness_s": max(staleness_values) if staleness_values else None,
             "gaps_detected_5m": max(gaps_values) if gaps_values else 0,
             "gaps_detected_total": sum(int(per_symbol[s].get("gaps_detected_total", 0) or 0) for s in self.symbols),
-            "reconnects_total": sum(reconnect_values),
-            "parse_errors_total": sum(parse_error_values),
+            "reconnects_total": sum(reconnect_values) + self._fault_reconnects_total,
+            "parse_errors_total": sum(parse_error_values) + self._fault_parse_errors_total,
             "last_kline_close_ts": max(last_close_candidates) if last_close_candidates else None,
+            "fault_inject": {
+                "enabled": self._fault_enabled,
+                "drop_symbols": sorted(self._fault_drop_symbols),
+                "delay_ms": self._fault_delay_ms,
+                "disconnect_every_s": self._fault_disconnect_every_s,
+                "corrupt_payload_rate": self._fault_corrupt_rate,
+                "disconnect_active": disconnect_active,
+            },
         }
 
 
@@ -322,6 +388,53 @@ def _parse_bool(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return False
+
+
+def parse_fault_inject(raw: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "drop_symbols": [],
+        "delay_ms": 0,
+        "disconnect_every_s": 0.0,
+        "corrupt_payload_rate": 0.0,
+        "enabled": False,
+    }
+    text = (raw or "").strip()
+    if not text:
+        return payload
+    parts = [piece.strip() for piece in text.split(",") if piece.strip()]
+    for part in parts:
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "drop_symbol":
+            symbol = value.upper()
+            if symbol:
+                payload["drop_symbols"].append(symbol)
+        elif key == "delay_ms":
+            try:
+                payload["delay_ms"] = max(0, int(float(value)))
+            except ValueError:
+                continue
+        elif key == "disconnect_every_s":
+            try:
+                payload["disconnect_every_s"] = max(0.0, float(value))
+            except ValueError:
+                continue
+        elif key == "corrupt_payload_rate":
+            try:
+                payload["corrupt_payload_rate"] = max(0.0, min(1.0, float(value)))
+            except ValueError:
+                continue
+    payload["drop_symbols"] = sorted(set(payload["drop_symbols"]))
+    payload["enabled"] = bool(
+        payload["drop_symbols"]
+        or payload["delay_ms"] > 0
+        or payload["disconnect_every_s"] > 0.0
+        or payload["corrupt_payload_rate"] > 0.0
+    )
+    return payload
 
 
 def load_bars_from_csv(path: Path, symbol: str, interval: str) -> list[RuntimeBar]:
@@ -503,6 +616,7 @@ async def fetch_ws_bars_once(ws_uri: str, symbol: str, interval: str, limit: int
 
 def make_stream(args, config: BinanceConfig):
     symbols = list(getattr(args, "symbols_list", []) or [args.symbol])
+    fault_inject = getattr(args, "fault_inject_config", None)
 
     if args.mode == "replay":
         if not args.from_csv:
@@ -513,6 +627,7 @@ def make_stream(args, config: BinanceConfig):
             make_stream_for_symbol=lambda symbol: ReplayBarStream(
                 load_bars_from_csv(Path(args.from_csv), symbol=symbol, interval=args.interval)
             ),
+            fault_inject=fault_inject,
         )
 
     if args.mode == "ws":
@@ -528,6 +643,7 @@ def make_stream(args, config: BinanceConfig):
                 stale_s=config.ws_stale_s if args.ws_stale_s is None else args.ws_stale_s,
                 gap_tolerance_s=config.ws_gap_tolerance_s if args.ws_gap_tolerance_s is None else args.ws_gap_tolerance_s,
             ),
+            fault_inject=fault_inject,
         )
 
     return MultiSymbolStream(
@@ -540,6 +656,7 @@ def make_stream(args, config: BinanceConfig):
             start_ts=parse_start_ts(args.start_ts),
             start_price=args.start_price * (1.0 if symbol.startswith("BTC") else 0.0625),
         ),
+        fault_inject=fault_inject,
     )
 
 
@@ -630,6 +747,7 @@ def run_self_check(args, config: BinanceConfig) -> tuple[int, dict[str, Any]]:
             "second": second_status.get("status_seq"),
             "ok": int(second_status.get("status_seq", 0) or 0) > int(first_status.get("status_seq", 0) or 0),
         },
+        "fault_inject": dict(getattr(args, "fault_inject_config", {}) or {}),
         "policy": config.policy,
         "trading_pair": {"base": base, "quote": quote},
         "config": redact_mapping(
@@ -734,6 +852,7 @@ def main() -> int:
     parser.add_argument("--ws-timeout-sec", type=float, default=12.0)
     parser.add_argument("--ws-stale-s", type=float)
     parser.add_argument("--ws-gap-tolerance-s", type=float)
+    parser.add_argument("--fault-inject", default="")
     parser.add_argument("--env-file", default="config/runtime.env")
     args = parser.parse_args()
 
@@ -775,6 +894,9 @@ def main() -> int:
         symbols_available = core_order + tail
     args.symbols_list = list(dict.fromkeys(symbols_available))
     args.symbol = symbols_available[0]
+    args.fault_inject_config = parse_fault_inject(args.fault_inject)
+    if args.fault_inject_config.get("enabled") and os.environ.get("ALLOW_FAULT_INJECT", "0").strip() not in {"1", "true", "yes", "on"}:
+        raise ValueError("fault injection requires ALLOW_FAULT_INJECT=1")
 
     if args.self_check:
         code, summary = run_self_check(args, config)

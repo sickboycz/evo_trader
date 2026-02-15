@@ -134,6 +134,10 @@ class EngineState:
     drift_reason: str = ""
     drift_symbol_states: dict[str, str] = field(default_factory=dict)
     drift_top_contributors: list[str] = field(default_factory=list)
+    drift_reference_profile_id: str | None = None
+    drift_reference_profile_hash: str | None = None
+    drift_reference_mode_id: str | None = None
+    drift_reference_dataset_hash: str | None = None
     core_allocation_split: dict[str, float] = field(default_factory=dict)
     symbol_feed_quality: dict[str, str] = field(default_factory=dict)
     disabled_symbols: list[str] = field(default_factory=list)

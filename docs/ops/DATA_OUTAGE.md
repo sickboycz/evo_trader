@@ -35,6 +35,12 @@
    - `DATA_RECOVERED` after stale incident
    - `DATA_DEGRADED` / `DATA_HEALTHY` on degraded transitions
    - `DRIFT_RED_CORE` / `DRIFT_RED_SYMBOL` / `DRIFT_RECOVERED` as applicable
+   - `SYMBOL_DISABLED_STALE` when a non-core symbol is automatically removed
 9. If `market_data_ready=true` but engine is still frozen with `frozen_reason=SIM_STALL`, intervene and restart engine process.
 10. Re-run smoke replay validation.
 11. Document outage window and impact.
+
+## v2.2 Notes
+- Sidecar test-only fault injection can be enabled with `ALLOW_FAULT_INJECT=1` and `--fault-inject ...`.
+- Control-plane now computes freeze/degrade using core-symbol liveness semantics when per-symbol status exists.
+- Non-core stale should degrade/disable symbol, not freeze core execution.

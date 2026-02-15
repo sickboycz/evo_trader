@@ -273,6 +273,45 @@ def compute_drift_report(
     }
 
 
+def compute_drift_report_against_profile(
+    reference_profile: dict,
+    current_returns_by_symbol: dict[str, list[float]],
+    *,
+    green_threshold: float = 0.35,
+    red_threshold: float = 0.70,
+    min_samples: int = 30,
+    w_jsd: float = 0.35,
+    w_psi: float = 0.30,
+    w_corr: float = 0.25,
+    w_vol_ratio: float = 0.10,
+) -> dict:
+    baseline = reference_profile.get("baseline", {}) if isinstance(reference_profile, dict) else {}
+    reference_returns = baseline.get("reference_returns_by_symbol", {}) if isinstance(baseline, dict) else {}
+    if not isinstance(reference_returns, dict):
+        reference_returns = {}
+    cleaned_reference = {
+        str(symbol): [float(value) for value in values]
+        for symbol, values in reference_returns.items()
+        if isinstance(symbol, str) and isinstance(values, list)
+    }
+    report = compute_drift_report(
+        cleaned_reference,
+        current_returns_by_symbol,
+        green_threshold=green_threshold,
+        red_threshold=red_threshold,
+        min_samples=min_samples,
+        w_jsd=w_jsd,
+        w_psi=w_psi,
+        w_corr=w_corr,
+        w_vol_ratio=w_vol_ratio,
+    )
+    report["reference_profile_id"] = reference_profile.get("profile_id")
+    report["reference_profile_hash"] = reference_profile.get("profile_hash")
+    report["reference_mode_id"] = reference_profile.get("mode_id")
+    report["reference_dataset_hash"] = reference_profile.get("dataset_hash")
+    return report
+
+
 def evaluate_go_live_gate(jsd: float, psi: float, corr: float) -> dict:
     reasons: list[str] = []
     state = "green"

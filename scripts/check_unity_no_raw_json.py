@@ -9,20 +9,26 @@ JSON_LIKE_STRING = re.compile(r'"[^"\n]*\{[^"\n]*:[^"\n]*\}[^"\n]*"')
 
 
 def main() -> int:
-    root = Path("unity_client/Assets/Scripts/Presenters")
+    roots = [
+        Path("unity_client/Assets/Scripts/Presenters"),
+        Path("unity_client/Assets/Scripts/UI/Status"),
+    ]
     failures: list[str] = []
-    if not root.exists():
-        print("presenters_dir_missing")
+    if not any(root.exists() for root in roots):
+        print("unity_scripts_dir_missing")
         return 1
 
-    for path in sorted(root.glob("*.cs")):
-        text_raw = path.read_text(encoding="utf-8")
-        text = text_raw.lower()
-        for needle in FORBIDDEN:
-            if needle.lower() in text:
-                failures.append(f"{path}: contains forbidden pattern '{needle}'")
-        if JSON_LIKE_STRING.search(text_raw):
-            failures.append(f"{path}: contains json-like string payload")
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.cs")):
+            text_raw = path.read_text(encoding="utf-8")
+            text = text_raw.lower()
+            for needle in FORBIDDEN:
+                if needle.lower() in text:
+                    failures.append(f"{path}: contains forbidden pattern '{needle}'")
+            if JSON_LIKE_STRING.search(text_raw):
+                failures.append(f"{path}: contains json-like string payload")
 
     if failures:
         for failure in failures:

@@ -139,6 +139,29 @@ class ControlPlaneState:
             drift["reasons"] = [str(drift.get("reason", "drift_state"))]
         return drift
 
+    def _calibration_payload(self) -> dict:
+        root = Path(os.environ.get("CALIBRATION_DIR", "outputs/calibration"))
+        defaults = self._load_json(root / "recommended_defaults_multi.json", default={})
+        drift = self._load_json(root / "recommended_drift_thresholds.json", default={})
+        safe = self._load_json(root / "safe_universes.json", default={})
+        thresholds = {}
+        if isinstance(drift, dict):
+            thresholds = drift.get("recommended_drift_thresholds", {}) if isinstance(drift.get("recommended_drift_thresholds"), dict) else {}
+        if not thresholds and isinstance(defaults, dict):
+            thresholds = defaults.get("recommended_drift_thresholds", {}) if isinstance(defaults.get("recommended_drift_thresholds"), dict) else {}
+        safe_universes: list[str] = []
+        if isinstance(safe, dict) and isinstance(safe.get("safe_universes"), list):
+            safe_universes = [str(item) for item in safe.get("safe_universes", []) if isinstance(item, str)]
+        elif isinstance(defaults, dict) and isinstance(defaults.get("safe_universes"), list):
+            safe_universes = [str(item) for item in defaults.get("safe_universes", []) if isinstance(item, str)]
+        return {
+            "safe_universes": safe_universes,
+            "green_threshold": thresholds.get("green_threshold"),
+            "red_threshold": thresholds.get("red_threshold"),
+            "summary_hash": defaults.get("summary_hash") if isinstance(defaults, dict) else None,
+            "reference_profiles_by_mode": defaults.get("reference_profiles_by_mode", {}) if isinstance(defaults, dict) else {},
+        }
+
     def _binance_payload(self) -> dict:
         default_payload = {
             "instance_id": None,
@@ -156,6 +179,7 @@ class ControlPlaneState:
             "last_kline_close_ts": None,
             "symbols_available": [],
             "symbol_status": {},
+            "fault_inject": {},
             "policy": "market_data_only",
         }
         if not self.binance_status_url:
@@ -196,6 +220,7 @@ class ControlPlaneState:
                 "last_kline_close_ts": parsed.get("last_kline_close_ts"),
                 "symbols_available": parsed.get("symbols_available", []),
                 "symbol_status": parsed.get("symbol_status", {}),
+                "fault_inject": parsed.get("fault_inject", {}),
                 "policy": str(parsed.get("policy", "market_data_only")),
             }
         )
@@ -228,6 +253,7 @@ class ControlPlaneState:
     def status_payload(self) -> dict:
         ops_state = self._load_ops()
         drift = self._drift_payload()
+        calibration = self._calibration_payload()
         events = self._load_events()
         latest_tick = self._latest_of_type(events, "tick.close")
         latest_council = self._latest_of_type(events, "COUNCIL_DECISION")
@@ -239,6 +265,9 @@ class ControlPlaneState:
         ws_state = str(binance.get("ws_state", "UNKNOWN")).upper()
         feed_quality_reported = str(binance.get("feed_quality_state", ws_state)).upper()
         symbol_status = binance.get("symbol_status")
+        core_staleness_values: list[float] = []
+        core_gap_values: list[int] = []
+        symbol_feed_states: list[dict[str, object]] = []
         if isinstance(symbol_status, dict):
             core_worst = FEED_QUALITY_HEALTHY
             noncore_worst = FEED_QUALITY_HEALTHY
@@ -246,8 +275,22 @@ class ControlPlaneState:
                 if not isinstance(symbol, str) or not isinstance(raw, dict):
                     continue
                 sym_state = str(raw.get("feed_quality_state", raw.get("ws_state", "UNKNOWN"))).upper()
+                sym_stale = self._float_or_none(raw.get("staleness_s"))
+                sym_gaps = int(raw.get("gaps_detected_5m", 0) or 0)
+                symbol_feed_states.append(
+                    {
+                        "symbol": symbol,
+                        "feed_quality_state": sym_state,
+                        "staleness_s": sym_stale,
+                        "gaps_detected_5m": sym_gaps,
+                        "reason": str(raw.get("fault_reason", "")),
+                    }
+                )
                 if symbol.startswith("BTC") or symbol.startswith("ETH"):
                     core_worst = worse_feed_quality(core_worst, sym_state)
+                    if sym_stale is not None:
+                        core_staleness_values.append(sym_stale)
+                    core_gap_values.append(sym_gaps)
                 else:
                     noncore_worst = worse_feed_quality(noncore_worst, sym_state)
             if core_worst in {FEED_QUALITY_STALE, FEED_QUALITY_DOWN}:
@@ -258,8 +301,14 @@ class ControlPlaneState:
                 FEED_QUALITY_DEGRADED,
             }:
                 feed_quality_reported = FEED_QUALITY_DEGRADED
-        staleness_s = self._float_or_none(binance.get("staleness_s"))
-        gaps_detected_5m = int(binance.get("gaps_detected_5m", 0) or 0)
+        if core_staleness_values:
+            staleness_s = max(core_staleness_values)
+        else:
+            staleness_s = self._float_or_none(binance.get("staleness_s"))
+        if core_gap_values:
+            gaps_detected_5m = max(core_gap_values)
+        else:
+            gaps_detected_5m = int(binance.get("gaps_detected_5m", 0) or 0)
         last_market_bar_close_ts = binance.get("last_kline_close_ts") if isinstance(binance.get("last_kline_close_ts"), str) else None
         raw_instance_id = binance.get("instance_id")
         instance_id = raw_instance_id.strip() if isinstance(raw_instance_id, str) and raw_instance_id.strip() else None
@@ -432,6 +481,31 @@ class ControlPlaneState:
         council_payload = latest_council.get("payload", {}) if isinstance(latest_council, dict) else {}
         policy_payload = latest_policy.get("payload", {}) if isinstance(latest_policy, dict) else {}
         policy_vector = policy_payload.get("policy", {}) if isinstance(policy_payload, dict) else {}
+        drift_symbol_states_raw = tick_payload.get("drift_symbol_states", {})
+        drift_symbol_states_list: list[dict[str, str]] = []
+        if isinstance(drift_symbol_states_raw, dict):
+            drift_symbol_states_list = [
+                {"symbol": str(symbol), "drift_state": str(state)}
+                for symbol, state in sorted(drift_symbol_states_raw.items(), key=lambda item: str(item[0]))
+            ]
+        farm_budgets = tick_payload.get("farm_budgets_remaining", {})
+        farm_trades = tick_payload.get("farm_trades_today", {})
+        farm_turnover = tick_payload.get("farm_turnover_per_day", {})
+        farm_budget_rows: list[dict[str, object]] = []
+        if isinstance(farm_budgets, dict):
+            farm_types = sorted({str(key) for key in farm_budgets.keys() if isinstance(key, str)})
+            for farm_type in farm_types:
+                farm_budget_rows.append(
+                    {
+                        "farm_type": farm_type,
+                        "budget_remaining": int(farm_budgets.get(farm_type, 0) or 0),
+                        "trades_today": int(farm_trades.get(farm_type, 0) or 0) if isinstance(farm_trades, dict) else 0,
+                        "turnover_per_day": float(farm_turnover.get(farm_type, 0.0) or 0.0)
+                        if isinstance(farm_turnover, dict)
+                        else 0.0,
+                    }
+                )
+        symbol_feed_states.sort(key=lambda row: str(row.get("symbol", "")))
 
         return {
             "mode": mode,
@@ -458,12 +532,24 @@ class ControlPlaneState:
             "turnover_today": tick_payload.get("turnover_per_day"),
             "fee_drag_today": tick_payload.get("fee_drag"),
             "slippage_drag_today": tick_payload.get("slippage_drag"),
+            "trades_today": tick_payload.get("trades_today"),
+            "farm_budgets_remaining": tick_payload.get("farm_budgets_remaining", {}),
+            "farm_trades_today": tick_payload.get("farm_trades_today", {}),
+            "farm_turnover_per_day": tick_payload.get("farm_turnover_per_day", {}),
+            "farm_budget_rows": farm_budget_rows,
+            "venture_quarantine_active": tick_payload.get("venture_quarantine_active", False),
             "active_symbols": tick_payload.get("active_symbols", []),
             "disabled_symbols": tick_payload.get("disabled_symbols", []),
             "active_symbol_scores": tick_payload.get("active_symbol_scores", {}),
             "core_allocation_split": tick_payload.get("core_allocation_split", {}),
             "drift_top_contributors": tick_payload.get("drift_top_contributors", []),
             "drift_symbol_states": tick_payload.get("drift_symbol_states", {}),
+            "drift_symbol_states_list": drift_symbol_states_list,
+            "symbol_feed_states": symbol_feed_states,
+            "drift_reference_profile_id": tick_payload.get("drift_reference_profile_id", drift.get("reference_profile_id")),
+            "drift_reference_profile_hash": tick_payload.get("drift_reference_profile_hash", drift.get("reference_profile_hash")),
+            "drift_reference_mode_id": tick_payload.get("drift_reference_mode_id", drift.get("reference_mode_id")),
+            "drift_reference_dataset_hash": tick_payload.get("drift_reference_dataset_hash", drift.get("reference_dataset_hash")),
             "settlements": {
                 "villages": tick_payload.get("villages_count"),
                 "towns": tick_payload.get("towns_count"),
@@ -492,6 +578,7 @@ class ControlPlaneState:
                 "preset_name": policy_payload.get("preset_name", tick_payload.get("policy_preset_name")),
                 "reasons": policy_payload.get("reasons", []),
             },
+            "calibration": calibration,
             "binance": binance_payload,
             "policy": {
                 "venue_mode": self.venue_mode,

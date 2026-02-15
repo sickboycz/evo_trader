@@ -11,6 +11,7 @@ from sidecars.binance.app import (
     load_bars_from_csv,
     parse_binance_ws_payload,
     parse_binance_ws_payload_details,
+    parse_fault_inject,
     run_self_check,
 )
 from sidecars.binance.config import BinanceConfig
@@ -193,3 +194,26 @@ def test_self_check_market_data_only_without_api_keys(monkeypatch) -> None:
     assert summary["trade_ready_reason"] == "policy_market_data_only"
     assert isinstance(summary["instance_id"], str)
     assert summary["checks"]["status_seq"]["ok"] is True
+
+
+def test_fault_inject_parser_and_status() -> None:
+    spec = parse_fault_inject("drop_symbol=SOLUSDT,delay_ms=5,disconnect_every_s=3,corrupt_payload_rate=0.25")
+    assert spec["enabled"] is True
+    assert "SOLUSDT" in spec["drop_symbols"]
+    assert spec["delay_ms"] == 5
+
+    stream = MultiSymbolStream(
+        symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+        mode="synthetic",
+        make_stream_for_symbol=lambda symbol: SyntheticBarStream(
+            symbol=symbol,
+            interval="1m",
+            seed=13 + len(symbol),
+            start_ts=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            start_price=40000.0 if symbol.startswith("BTC") else 2500.0,
+        ),
+        fault_inject=spec,
+    )
+    status = stream.status()
+    assert status["fault_inject"]["enabled"] is True
+    assert status["symbol_status"]["SOLUSDT"]["feed_quality_state"] == "STALE"
